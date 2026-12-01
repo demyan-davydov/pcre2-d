@@ -1,11 +1,12 @@
-/// Thin @nogc nothrow wrapper over the 16-bit PCRE2 library.
+/// Thin nothrow wrapper over the 16-bit PCRE2 library.
 ///
-/// * `Regex`: compiled pattern, reference counted (atomically), immutable after `compile`,
-///   safe to copy to and use from many threads at once.
+/// * `Regex`: a handle of a compiled pattern, immutable after `compile`, owned by the GC (the pattern is freed when
+///   the GC finds no copy of the handle). A plain value: copied to and used from many threads at once, of any
+///   qualifier, in any GC array.
 /// * `MatchData`: per-thread scratch (ovector, match context, JIT stack). Not thread safe,
 ///   not copyable; matching with it allocates nothing on the GC heap and takes no lock.
 /// All inputs are `const(wchar)[]` (UTF-16 code units) and all outputs are offsets / slices
-/// of the caller's data or of caller-provided buffers. Nothing here uses the GC.
+/// of the caller's data or of caller-provided buffers. Only `Regex.compile` uses the GC: matching is `@nogc`.
 module pcre2.regex;
 
 import core.atomic : atomicFetchAdd, atomicFetchSub;
@@ -111,9 +112,46 @@ bool libraryHasJit() pure nothrow @nogc @trusted
 
 private shared size_t lastRegexId;
 
+version (PCRE2D_TestHooks)
+{
+    private shared ptrdiff_t livePayloadCount;
+
+    /// Test only (`PCRE2D_TestHooks`): compiled patterns not freed yet, so a test sees a pattern freed once, and
+    /// freed at all, whatever copies of its `Regex` were made and dropped.
+    ptrdiff_t livePayloads() nothrow @nogc @trusted
+    {
+        import core.atomic : atomicLoad;
+
+        return atomicLoad(livePayloadCount);
+    }
+
+    private __gshared size_t[4096] freedIds; // the ids of the last patterns freed, a ring
+    private shared size_t freedCount;
+
+    private void noteFreed(size_t id) nothrow @nogc @trusted
+    {
+        freedIds[(atomicFetchAdd(freedCount, 1)) % freedIds.length] = id;
+    }
+
+    /// Test only (`PCRE2D_TestHooks`): true if the pattern of this `id` was freed (among the last 4096 freed).
+    bool patternFreed(size_t id) nothrow @nogc @trusted
+    {
+        import core.atomic : atomicLoad;
+
+        const n = atomicLoad(freedCount);
+        foreach (i; 0 .. n < freedIds.length ? n : freedIds.length)
+            if (freedIds[i] == id)
+                return true;
+        return false;
+    }
+}
+
+// What a `Regex` denotes: allocated on the GC heap by `compile` and never changed after it; the GC finalizes it
+// (frees the PCRE2 code) once no `Regex` refers to it. Druntime runs finalizers after it has resumed the other
+// threads, so freeing the code (malloc, the JIT's executable memory) there cannot wait for a lock a stopped thread
+// holds.
 private struct Payload
 {
-    shared size_t refs;
     size_t id; // unique per compiled Regex in this process, never 0
     pcre2_code_16* code;
     uint options; // compile options incl. flags (UTF etc.)
@@ -125,53 +163,53 @@ private struct Payload
     uint nameCount;
     uint nameEntrySize;
     const(wchar)* nameTable;
-}
 
-// The reference counting, the C free functions and `free` are not `pure`, but a compiled `Regex` is
-// immutable and its sharing is not observable through the type system, so `this(this)` and `~this()`
-// are declared `pure` by casting these helpers to `pure` function types. This lets `pure` code
-// (constructors, `dup`) hold a `Regex` by value.
-private void retainPayload(Payload* pl) nothrow @nogc @trusted
-{
-    atomicFetchAdd(pl.refs, 1);
-}
+    @disable this(this); // one per compiled pattern: a copy would free the code twice
 
-private void releasePayload(Payload* pl) nothrow @nogc @trusted
-{
-    if (atomicFetchSub(pl.refs, 1) == 1)
+    ~this() nothrow @nogc @trusted
     {
-        pcre2_code_free_16(pl.code);
-        free(pl);
+        if (code is null)
+            return;
+        pcre2_code_free_16(code);
+        code = null;
+        version (PCRE2D_TestHooks)
+        {
+            atomicFetchSub(livePayloadCount, 1);
+            noteFreed(id);
+        }
     }
 }
 
-private alias PurePayloadFn = void function(Payload*) pure nothrow @nogc;
 private alias PureMatchDataFn = void function(MatchData*) pure nothrow @nogc;
-private alias PureCompileFn = Regex function(const(wchar)[], Flags, out CompileError, Limits) pure nothrow @nogc;
+private alias PureCompileFn = Regex function(const(wchar)[], Flags, out CompileError, Limits) pure nothrow;
 
 // The type a `Regex` holds its payload by: declared without a body, so the compiler sees no fields behind the
-// pointer. A `pure` copy constructor or `compile` then counts as making a unique value, which converts to
-// `immutable` or `shared`; through a `Payload*` the compiler would see the pointers inside and refuse.
+// pointer, and the pointer is to immutable: a `Regex` has no mutable indirection and converts to and from every
+// qualifier as a plain value, with no copy constructor (druntime does not call one when it moves the elements of a
+// GC array, while it does finalize the old block).
 private struct PayloadHandle;
 
-/// Compiled pattern. Copying shares the compiled code (atomic refcount).
+/// Compiled pattern: a handle the GC owns. Copies of any qualifier are plain copies sharing the compiled code,
+/// freed when the GC finds no copy left (a copy kept only in memory the GC does not scan, such as a malloc'd
+/// block, does not count: register that block with `GC.addRange` or keep a copy elsewhere).
 struct Regex
 {
-    private PayloadHandle* h;
+    private immutable(PayloadHandle)* h;
 
-    private inout(Payload)* p() inout pure nothrow @nogc @trusted { return cast(inout(Payload)*) h; }
+    private const(Payload)* p() const pure nothrow @nogc @trusted { return cast(const(Payload)*) h; }
 
     /// Compiles `pattern`. On failure returns an empty `Regex` (`!re.valid`) and fills `err`.
-    /// It is `pure` (the allocations and the process-unique `id` are not observable through the type system, as
-    /// with the copies), so its result converts to `immutable` at once: `immutable re = Regex.compile(...)`.
+    /// It is `pure` (the allocations and the process-unique `id` are not observable through the type system), and a
+    /// `Regex` converts to `immutable` as any plain value does: `immutable re = Regex.compile(...)`. It allocates
+    /// the handle on the GC heap: the one call of the binding that is not `@nogc`.
     static Regex compile(const(wchar)[] pattern, Flags flags, out CompileError err,
-        Limits limits = Limits.init) pure nothrow @nogc @trusted
+        Limits limits = Limits.init) pure nothrow @trusted
     {
         return (cast(PureCompileFn) &compileImpure)(pattern, flags, err, limits);
     }
 
     private static Regex compileImpure(const(wchar)[] pattern, Flags flags, out CompileError err,
-        Limits limits) nothrow @nogc @trusted
+        Limits limits) nothrow @trusted
     {
         uint opts = 0;
         if (flags & Flags.caseless) opts |= PCRE2_CASELESS;
@@ -191,15 +229,9 @@ struct Regex
             err = CompileError(ec, eo);
             return Regex.init;
         }
-        auto pl = cast(Payload*) malloc(Payload.sizeof);
-        if (pl is null)
-        {
-            pcre2_code_free_16(code);
-            err = CompileError(PCRE2_ERROR_NOMEMORY, 0);
-            return Regex.init;
-        }
-        *pl = Payload.init;
-        pl.refs = 1;
+        auto pl = new Payload; // finalized by the GC: its destructor frees `code`
+        version (PCRE2D_TestHooks)
+            atomicFetchAdd(livePayloadCount, 1);
         pl.id = atomicFetchAdd(lastRegexId, 1) + 1;
         pl.code = code;
         pl.options = opts;
@@ -215,74 +247,8 @@ struct Regex
         if (!(flags & Flags.noJit) && libraryHasJit())
             pl.jit = pcre2_jit_compile_16(code, PCRE2_JIT_COMPLETE) == 0; // else: interpreter fallback
         Regex r;
-        r.h = cast(PayloadHandle*) pl;
+        r.h = cast(immutable(PayloadHandle)*) pl;
         return r;
-    }
-
-    /// Copies share the payload, whatever the qualifiers of the source and of the copy: the payload is not changed
-    /// after `compile` but for its atomic count of references, so a mutable, const, immutable or shared `Regex` all
-    /// denote the same immutable pattern. `immutable` is the one to give to other threads (it is implicitly shared
-    /// and converts to the `const` the matching calls take); `shared` copies are allowed for completeness.
-    /// The constructors differ by the source only: being `pure`, each makes a copy of any qualifier.
-    this(ref return scope const Regex rhs) pure nothrow @nogc @trusted
-    {
-        h = cast(PayloadHandle*) retained(rhs.p);
-    }
-    /// ditto
-    this(ref return scope immutable Regex rhs) pure nothrow @nogc @trusted
-    {
-        h = cast(PayloadHandle*) retained(rhs.p);
-    }
-    /// ditto
-    this(ref return scope const shared Regex rhs) pure nothrow @nogc @trusted
-    {
-        h = cast(PayloadHandle*) retained(cast(const(Payload)*) rhs.h);
-    }
-
-    /// Assignment from a `Regex` of any qualifier (the generated one would take only a mutable source).
-    ref Regex opAssign(Regex rhs) return pure nothrow @nogc @trusted
-    {
-        auto old = h;
-        h = rhs.h;
-        rhs.h = old; // the destructor of `rhs` releases the old pattern
-        return this;
-    }
-    /// ditto
-    ref Regex opAssign(ref return scope const Regex rhs) return pure nothrow @nogc @trusted
-    {
-        return replacedBy(rhs.p);
-    }
-    /// ditto
-    ref Regex opAssign(ref return scope immutable Regex rhs) return pure nothrow @nogc @trusted
-    {
-        return replacedBy(rhs.p);
-    }
-    /// ditto
-    ref Regex opAssign(ref return scope const shared Regex rhs) return pure nothrow @nogc @trusted
-    {
-        return replacedBy(cast(const(Payload)*) rhs.h);
-    }
-
-    // Takes a reference on `pl` before it drops the old one, so assigning a `Regex` to itself is safe
-    private ref Regex replacedBy(const(Payload)* pl) return pure nothrow @nogc @trusted
-    {
-        auto old = h;
-        h = cast(PayloadHandle*) retained(pl);
-        if (old) (cast(PurePayloadFn) &releasePayload)(cast(Payload*) old);
-        return this;
-    }
-
-    private static Payload* retained(const(Payload)* pl) pure nothrow @nogc @trusted
-    {
-        auto mutable = cast(Payload*) pl;
-        if (mutable) (cast(PurePayloadFn) &retainPayload)(mutable);
-        return mutable;
-    }
-
-    ~this() pure nothrow @nogc @trusted
-    {
-        if (h) (cast(PurePayloadFn) &releasePayload)(cast(Payload*) h);
-        h = null;
     }
 
     /// Process-unique number of the compiled pattern (copies share it; never 0, 0 if `!valid`).
@@ -330,7 +296,7 @@ struct Regex
         return e[1 .. 1 + n];
     }
 
-    private inout(Payload)* payload() inout pure nothrow @nogc @safe { return p; }
+    private const(Payload)* payload() const pure nothrow @nogc @safe { return p; }
 }
 
 /// Matching scratch of one thread: match data (the ovector), match context and, for JIT patterns, a JIT stack.
@@ -340,8 +306,9 @@ struct Regex
 /// ok)` to size it for `re`) and give the `Regex` to each call: `md.match(re, text)`. One `MatchData` serves every
 /// `Regex` of the thread: before a call it takes the limits of `re` and grows its ovector if `re` has more groups.
 ///
-/// The results (`group`, `groupCount`) are those of the last call. The `Regex` must stay alive while a range over
-/// it is used; it need not live between calls (the `MatchData` keeps no reference).
+/// The results (`group`, `groupCount`) are those of the last call. A range keeps a copy of its `Regex`, so the
+/// pattern lives as long as the range; the `MatchData` itself keeps no reference between calls (it may live in
+/// memory the GC does not scan).
 ///
 /// The ovector only grows: a scratch that met a regex with many groups keeps that size (16 bytes per group, at most
 /// about 1 MB) for its whole life. The groups belong to the last call: a range's `front` shows the current match
@@ -614,12 +581,14 @@ struct MatchData
 
     /// `matches` that reads lone surrogates as U+FFFD, like `matchLossy`. The subject given to the range is
     /// the copy while one is needed. Another Lossy call on this `MatchData` rewrites that copy, so it ends the
-    /// range at once: the range becomes empty with `status == MatchStatus.error` (never a stale read). `re` must
-    /// stay alive while the range is used.
+    /// range at once: the range becomes empty with `status == MatchStatus.error` (never a stale read). The range
+    /// keeps a copy of `re`.
     Matches matchesLossy(ref const Regex re, return scope const(wchar)[] subject, size_t start = 0)
         return nothrow @nogc @trusted
     {
-        return matchesLossyWith(cast(Payload*) re.payload, subject, start);
+        auto r = matchesLossyWith(cast(Payload*) re.payload, subject, start);
+        r.re = re;
+        return r;
     }
 
     private Matches matchesLossyWith(Payload* p, const(wchar)[] subject, size_t start) return nothrow @nogc @trusted
@@ -730,11 +699,13 @@ struct MatchData
     /// subject is validated once; later steps skip the check (not with `Flags.matchInvalidUtf`, see there). A limit
     /// stop (`matchLimit`, ...) is reported the same way: an empty range or a range that ends early, with that
     /// `status`. Using another `Regex` with this `MatchData` while a range is open ends the range with `error`.
-    /// `re` must stay alive while the range is used.
+    /// The range keeps a copy of `re`, so the pattern lives as long as the range.
     Matches matches(ref const Regex re, return scope const(wchar)[] subject, size_t start = 0)
         return nothrow @nogc @trusted
     {
-        return matchesWith(cast(Payload*) re.payload, subject, start);
+        auto r = matchesWith(cast(Payload*) re.payload, subject, start);
+        r.re = re;
+        return r;
     }
 
     private Matches matchesWith(Payload* p, const(wchar)[] subject, size_t start) return nothrow @nogc @trusted
@@ -800,6 +771,7 @@ private bool hasSurrogate(const(wchar)[] text) pure nothrow @nogc @safe
 /// Input range returned by `MatchData.matches`. Holds a pointer to the `MatchData`.
 struct Matches
 {
+    private Regex re; // keeps the compiled pattern alive while the range is
     private MatchData* m;
     private const(wchar)[] subject;
     private size_t pos;

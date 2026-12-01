@@ -260,7 +260,7 @@ unittest
     foreach (i; 0 .. N)
     {
         ths[i] = new Thread({
-            auto local = re; // refcounted copy
+            auto local = re; // a copy of the handle
             bool ok;
             auto md = MatchData.createFromPattern(local, ok);
             if (!ok) return;
@@ -281,15 +281,20 @@ unittest
     assert(atomicLoad(okCount) == N);
 }
 
-@("the whole API is @nogc nothrow and allocates nothing on the GC heap while matching")
+@("all but compile is @nogc nothrow, and nothing is allocated on the GC heap while matching")
 unittest
 {
     import core.memory : GC;
 
-    static void body() @nogc nothrow
+    static assert(!__traits(compiles, () @nogc { CompileError e; return Regex.compile(`a`w, Flags.utf, e); }),
+        "compile allocates the handle on the GC heap");
+    CompileError e;
+    const re = Regex.compile(`(?<w>\w+)@(\w+)`w, Flags.utf | Flags.caseless, e);
+    const bad = Regex.compile(`(`w, Flags.utf, e);
+    const e2 = e;
+
+    void body() @nogc nothrow
     {
-        CompileError e;
-        auto re = Regex.compile(`(?<w>\w+)@(\w+)`w, Flags.utf | Flags.caseless, e);
         assert(re.valid);
         bool ok;
         auto md = MatchData.createFromPattern(re, ok);
@@ -299,8 +304,6 @@ unittest
             ++n;
         assert(n == 2);
         char[128] buf;
-        CompileError e2;
-        auto bad = Regex.compile(`(`w, Flags.utf, e2);
         assert(!bad.valid && getErrorMessage(e2.code, buf[]).length);
     }
 
@@ -372,7 +375,7 @@ unittest
 
     static Holder make(Holder h) pure nothrow @nogc @safe
     {
-        Holder copy = h; // copy constructor
+        Holder copy = h; // a plain copy
         return copy; // destructors of temporaries
     }
 
@@ -471,7 +474,7 @@ unittest
     }
 }
 
-@("a Regex copied and destroyed from pure code by many threads keeps its refcount right")
+@("a Regex copied around from pure code by many threads stays valid")
 unittest
 {
     import core.thread : Thread;
@@ -599,10 +602,11 @@ unittest
 {
     import core.memory : GC;
 
-    static void body() @nogc nothrow
+    CompileError e;
+    const re = Regex.compile(`a.b`w, Flags.utf, e);
+
+    void body() @nogc nothrow
     {
-        CompileError e;
-        auto re = Regex.compile(`a.b`w, Flags.utf, e);
         assert(re.valid);
         bool ok;
         auto md = MatchData.createFromPattern(re, ok);
@@ -915,11 +919,12 @@ unittest
 {
     import core.memory : GC;
 
-    static void body() @nogc nothrow
+    CompileError e;
+    const a = Regex.compile(`a.b`w, Flags.utf, e);
+    const b = Regex.compile(`(x)(y)(z)`w, Flags.utf | Flags.noJit, e);
+
+    void body() @nogc nothrow
     {
-        CompileError e;
-        auto a = Regex.compile(`a.b`w, Flags.utf, e);
-        auto b = Regex.compile(`(x)(y)(z)`w, Flags.utf | Flags.noJit, e);
         assert(a.valid && b.valid);
         bool ok;
         auto md = MatchData.create(1, ok);
@@ -1087,11 +1092,11 @@ unittest
     assert(md.match(ir, "ab 12"w) == MatchStatus.match && md.group(1) == Capture(3, 5, true));
     foreach (m; md.matchesLossy(irFromShared, "1 22"w)) {}
     {
-        immutable Regex inner = re; // dies here: one reference less, the others still work
+        immutable Regex inner = re; // dies here: the others still work
     }
     assert(md.match(re, "7"w) == MatchStatus.match && md.match(fromShared, "8"w) == MatchStatus.match);
 
-    // assignment: over an empty one, over another pattern, to itself; the counts stay right (no early free)
+    // assignment: over an empty one, over another pattern, to itself (no early free)
     auto other = mk(`x`w, Flags.utf);
     CompileError e2;
     Regex slot;
@@ -1184,7 +1189,7 @@ unittest
         Regex interpreted;
     }
 
-    static immutable(Compiled) build(const(wchar)[] pattern, out CompileError e) pure nothrow @nogc
+    static immutable(Compiled) build(const(wchar)[] pattern, out CompileError e) pure nothrow
     {
         Compiled c = {regex: Regex.compile(pattern, Flags.utf, e)};
         if (c.regex.jitEnabled && libraryHasJit() && config(ConfigWhat.unicode) == 1)
@@ -1249,4 +1254,120 @@ unittest
         wchar[2] buffer = "aa"w;
         return m.matches(r, buffer[]);
     }));
+}
+
+@("Regex values in GC arrays: copies druntime moves (append, array, a literal, dup) free each pattern once, and all of them")
+unittest
+{
+    import core.memory : GC;
+    import std.algorithm : filter;
+    import std.array : array;
+
+    static struct Holder
+    {
+        Regex re;
+        size_t n;
+    }
+
+    static void churn()
+    {
+        Holder[] all;
+        foreach (i; 0 .. 100)
+            all ~= Holder(mk(`a\d`w, Flags.utf), i); // the block moves to bigger ones many times
+        auto odd = all.filter!(h => h.n % 2).array; // an Appender's block
+        auto two = [all[0], all[1]];
+        auto copy = all.dup;
+        bool ok;
+        auto md = MatchData.create(ok);
+        assert(ok);
+        foreach (list; [all, odd, two, copy])
+            foreach (ref h; list)
+                assert(md.match(h.re, "a1"w) == MatchStatus.match);
+    }
+
+    foreach (_; 0 .. 3)
+        GC.collect();
+    const before = livePayloads();
+    foreach (_; 0 .. 5)
+        churn();
+    foreach (_; 0 .. 3)
+        GC.collect();
+    const left = livePayloads() - before;
+    assert(left >= 0, "a pattern was freed more than once");
+    // 500 patterns made: a holder never finalized keeps them all. The GC is conservative, so some may stay: none in a
+    // plain build, about a fifth under AddressSanitizer (its stacks and shadow hold stale pointers)
+    assert(left < 250, "the patterns of the dropped arrays are not freed");
+}
+
+@("a Regex converts between mutable, const, immutable and shared as a plain value: arrays of it too")
+unittest
+{
+    static assert(is(const(Regex) : Regex) && is(Regex : immutable(Regex)) && is(immutable(Regex) : Regex));
+    static assert(is(shared(Regex) : Regex) && is(Regex : shared(Regex)));
+    Regex[] list = [mk(`a`w, Flags.utf), mk(`b`w, Flags.utf)];
+    immutable(Regex)[] frozen = list.idup;
+    const(Regex)[] view = frozen;
+    Regex[] back = view.dup;
+    static struct Compiled
+    {
+        Regex regex;
+        Regex interpreted;
+        wstring pattern;
+    }
+
+    CompileError e;
+    immutable Compiled both = Compiled(Regex.compile(`c`w, Flags.utf, e), Regex.compile(`c`w, Flags.utf | Flags.noJit, e), "c");
+    const(Compiled) view2 = both;
+    Compiled again = view2; // a struct of regexes and immutable data converts as a value too
+    bool ok;
+    auto md = MatchData.create(ok);
+    assert(ok && md.match(frozen[1], "b"w) == MatchStatus.match && md.match(back[0], "a"w) == MatchStatus.match);
+    assert(md.match(again.interpreted, "c"w) == MatchStatus.match);
+}
+
+@("std.concurrency passes an immutable Regex to another thread")
+unittest
+{
+    import std.concurrency : ownerTid, receiveOnly, send, spawn;
+
+    static void worker()
+    {
+        auto re = receiveOnly!(immutable Regex)();
+        bool ok;
+        auto md = MatchData.create(ok);
+        ownerTid.send(ok && md.match(re, "ab 12"w) == MatchStatus.match && md.group(0) == Capture(3, 5, true));
+    }
+
+    CompileError e;
+    immutable re = Regex.compile(`\d+`w, Flags.utf, e);
+    auto tid = spawn(&worker);
+    tid.send(re);
+    assert(receiveOnly!bool());
+}
+
+@("a range keeps its regex alive: one whose Regex was a local of the function that made it survives collections")
+unittest
+{
+    import core.memory : GC;
+
+    static Matches digitsOf(ref MatchData md, out size_t id)
+    {
+        auto re = mk(`\d`w, Flags.utf); // its only copy is gone when this returns, but for the range's
+        id = re.id;
+        return md.matches(re, "1 2 3"w);
+    }
+
+    bool ok;
+    auto md = MatchData.create(ok);
+    assert(ok);
+    size_t id;
+    size_t[] found;
+    foreach (m; digitsOf(md, id))
+    {
+        foreach (_; 0 .. 3)
+            GC.collect();
+        assert(!patternFreed(id), "the pattern of a range being walked was freed");
+        found ~= m.begin;
+    }
+    assert(found == [0, 2, 4]);
 }

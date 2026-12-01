@@ -1,5 +1,5 @@
 name "pcre2"
-description "D binding for PCRE2 (16-bit, UTF-16, @nogc; bundles PCRE2 10.49, built from source)"
+description "D binding for PCRE2 (16-bit, UTF-16, nothrow, @nogc matching; bundles PCRE2 10.49, built from source)"
 license "BSD-3-Clause"
 copyright "Copyright (c) the pcre2-d authors; PCRE2 is (c) University of Cambridge, Philip Hazel, Zoltan Herczeg"
 targetType "sourceLibrary"

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.0 (unreleased)
+
+Breaking: `Regex` is a handle the GC owns, and `Regex.compile` is no longer `@nogc`.
+
+- Why: 0.2.0 counted the references of a `Regex` by copy constructors, and druntime does not call a copy constructor
+  when it moves the elements of a GC array (`~=` into a new block, `std.array.array`), while it does finalize the old
+  block. A `Regex` held in a GC array was then freed too early (a use after free, heap corruption) or never.
+- `Regex` holds an immutable pointer to the compiled pattern and nothing else: no copy constructor, `opAssign`,
+  destructor or count. The pattern is a GC block whose finalizer frees the PCRE2 code and its JIT code once no copy
+  of the handle is left. Copies of any qualifier are plain copies, in any GC array; a struct of regexes and immutable
+  data converts to `immutable` as a value (no `pure` builder needed); `std.concurrency` passes an `immutable Regex`
+  (the `immutable` class box of the 0.2.0 README is no longer needed).
+- `Regex.compile` stays `pure nothrow`, not `@nogc`: it allocates the handle's block. Matching, `MatchData`, `Matches`,
+  `getErrorMessage` and `config` stay `@nogc nothrow`.
+- A range (`matches`, `matchesLossy`) keeps a copy of its `Regex`: a range made from a regex that then goes out of
+  scope still matches (before, the caller had to keep the regex alive).
+- A copy of a `Regex` kept only in memory the GC does not scan does not keep the pattern alive (see OWNERSHIP.md).
+- Tests (`PCRE2D_TestHooks`): `livePayloads()` counts the patterns not freed, `patternFreed(id)` tells a freed one. A
+  test drops regexes moved by `~=`, `array`, a literal and `dup`, and checks each is freed once, and all of them.
+
 ## 0.2.0 (2026-12-01)
 
 Breaking: the names of 0.1.0 and the `MatchData` tied to a `Regex` are removed.

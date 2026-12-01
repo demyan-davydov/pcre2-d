@@ -1,7 +1,8 @@
 # pcre2 (pcre2-d)
 
 D binding for [PCRE2](https://github.com/PCRE2Project/pcre2): the **16-bit** library only, so patterns and
-subjects are UTF-16 (`wchar`) and all positions are UTF-16 code unit offsets. The whole API is `@nogc nothrow`, and
+subjects are UTF-16 (`wchar`) and all positions are UTF-16 code unit offsets. The API is `nothrow`, and all of it but
+`Regex.compile` is `@nogc` (compile puts the handle of the pattern on the GC heap; matching allocates nothing there).
 `@safe` code under `-preview=dip1000` can use it: a subject on the stack is matched, a range is walked, and a range
 cannot outlive its `MatchData` or its subject. `compile`, `getErrorMessage` and `config` are `pure`.
 PCRE2 is bundled and compiled on your machine; nothing is downloaded at build time.
@@ -53,23 +54,23 @@ immutable forThreads = Regex.compile(`ERROR`w, Flags.utf, err); // compile is pu
 - `MatchData.matches` runs the first search inside the call: for an invalid subject the range comes back **empty**
   with `status == MatchStatus.badUtf` before any element; the same holds for limit stops (`status` tells which).
 - `Regex.id` is a process-unique number of a compiled pattern (copies share it), usable as a key for a per-thread
-  cache of `MatchData`. `Regex.compile`, `Regex`'s copy constructors and destructor, and `MatchData`'s destructor
-  are `pure nothrow @nogc`, so `pure` code can hold them by value.
-- **Qualified copies.** A `Regex` copies into and out of `const`, `immutable` and `shared`; `compile` is `pure`, so
-  `immutable re = Regex.compile(...)` works. `immutable` is the way to give a regex to other threads (it converts to
-  the `const` the matching calls take). `std.concurrency`'s `spawn` and `send` do not take it: Phobos cannot pass a
-  struct with a destructor to `spawn`, and `Variant` does not support copy constructors. Put it into an `immutable`
-  class instead: a class goes by reference, so nothing is copied on the way.
-  ```d
-  final class RegexBox { Regex re; this(ref const Regex r) immutable pure { re = r; } }
-  tid.send(new immutable RegexBox(re));          // the thread: auto re = receiveOnly!(immutable RegexBox)().re;
-  ```
-  A struct that holds a `Regex` copies as usual, but into `immutable` only if it has its own copy constructor or is
-  made by a `pure` function (`compile` is one, so a builder of such a struct can be too):
+  cache of `MatchData`. `Regex.compile` is `pure`, and `MatchData`'s destructor too, so `pure` code can make and hold
+  them.
+- **A `Regex` is a handle the GC owns.** It holds an immutable pointer to the compiled pattern and nothing else: no
+  copy constructor, no destructor, no reference count. The GC frees the pattern (its PCRE2 and JIT code) when no copy
+  of the handle is left. So it is a plain value of any qualifier: `immutable re = Regex.compile(...)`, `const`,
+  `shared`, back again, in any GC array, through `std.concurrency` (`tid.send(re)` of an `immutable Regex`). A struct
+  holding regexes and other immutable data converts the same way:
   ```d
   struct Compiled { Regex regex; Regex interpreted; }
-  immutable(Compiled) build(const(wchar)[] pattern) pure { CompileError e; Compiled c = ...; return c; }
+  immutable Compiled c = Compiled(Regex.compile(...), ...);   // no cast, no pure builder needed
   ```
+  `immutable` is the way to give a regex to other threads (it converts to the `const` the matching calls take). A
+  range keeps a copy of its regex, so the pattern lives as long as the range. A copy kept only in memory the GC does
+  not scan (a malloc'd block) does not keep the pattern alive: register that memory with `GC.addRange`, or keep
+  another copy where the GC sees it. Until 0.2.0 `Regex` was reference counted; 0.2.0 counted by copy constructors,
+  which druntime does not call when it moves the elements of a GC array (while it finalizes the old block), so a
+  `Regex` in a GC array was freed too early or never.
 - **Names** follow the C functions without the `pcre2_` prefix: `match`, `getErrorMessage`, `getStartchar`,
   `substringNumberFromName`, `createFromPattern`, `config`. Extras built on them add a suffix (`matchLossy`,
   `matchesLossy`). The names of 0.1.0 (`search`, `errorMessage`, `badUtfOffset`, `groupIndex`) are gone since 0.2.0.
@@ -97,7 +98,8 @@ immutable forThreads = Regex.compile(`ERROR`w, Flags.utf, err); // compile is pu
   cost of a simple match (about 15 ns of a match against 50 of the checked one, for 100 units).
 - `badOffset`: `start` is past the end of the subject or inside a surrogate pair. An invalid `Regex` / `MatchData` gives
   `error` / 0 values instead of crashing.
-- Ownership and threading: [OWNERSHIP.md](OWNERSHIP.md). `Regex` is shared and immutable; `MatchData` is per thread.
+- Ownership and threading: [OWNERSHIP.md](OWNERSHIP.md). `Regex` is shared, immutable and owned by the GC; `MatchData`
+  is per thread.
 
 ## Limits and runaway patterns
 
