@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.3.0 (2026-12-01)
 
 Breaking: `Regex` is a handle the GC owns, and `Regex.compile` is no longer `@nogc`.
 
