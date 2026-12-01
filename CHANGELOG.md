@@ -1,11 +1,22 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (unreleased)
 
-- Tests: the fast path of `matchLossy` / `matchesLossy` is now pinned. A unittest build counts the calls where PCRE2
-  validated the subject (`MatchData.utfChecks`, only under `version (unittest)`; release builds have neither the field
-  nor the count), and a test checks that a text without surrogates (also one whose surrogate lies before the readable
-  part) is matched with no check, while a pair or a lone surrogate is checked. Closes the known issue of 0.1.2.
+Breaking: the names of 0.1.0 and the `MatchData` tied to a `Regex` are removed.
+
+- Removed the aliases `search`, `errorMessage`, `badUtfOffset`, `groupIndex` and `MatchData.create(re, ok)`; use
+  `match`, `getErrorMessage`, `getStartchar`, `substringNumberFromName`, `createFromPattern`.
+- Removed the calls without a regex (`match(text)`, `matches(text)`, `matchLossy(text)`, `matchesLossy(text)`): give
+  the `Regex` to each call. `createFromPattern(re, ok)` now only sizes the ovector for `re`, as
+  `pcre2_match_data_create_from_pattern` does; the scratch keeps no reference on `re` and serves any regex.
+- `Regex` copies into and out of `const`, `immutable` and `shared` (copy constructors instead of the postblit), and
+  `Regex.compile` is `pure`, so `immutable re = Regex.compile(...)` works: an immutable `Regex` is the way to give it to
+  other threads. `std.concurrency` still cannot pass it (Phobos limits, see README).
+- Tests: the fast path of `matchLossy` / `matchesLossy` is now pinned. The `unittest` configuration of this package
+  sets the version `PCRE2D_TestHooks`, under which `MatchData.utfChecks` counts the calls where PCRE2 validated the
+  subject; a dependent's build, unittest or not, has neither the field nor the count. A test checks that a text
+  without surrogates (also one whose surrogate lies before the readable part) is matched with no check, while a pair
+  or a lone surrogate is checked. Closes the known issue of 0.1.2.
 
 ## 0.1.3 (2026-11-25)
 
@@ -23,7 +34,7 @@
   So a lone surrogate lying before that part of the text is neither seen nor repaired: PCRE2 does not read it either,
   and the result does not change.
 
-Known issues (closed in Unreleased):
+Known issues (closed in 0.2.0):
 
 - Nothing in the tests shows that the fast path of `matchLossy` / `matchesLossy` is really taken: the tests compare
   answers only, so a change that validates every text again would pass them and lose the speed-up silently.

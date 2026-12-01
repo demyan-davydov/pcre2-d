@@ -22,16 +22,17 @@ import pcre2;
 
 CompileError err;
 auto re = Regex.compile(`(?<key>\w+)=(\d+)`w, Flags.utf | Flags.caseless, err);
-if (!re.valid) { /* err.code, err.offset (code units in the pattern); errorMessage(err.code, buf) */ }
+if (!re.valid) { /* err.code, err.offset (code units in the pattern); getErrorMessage(err.code, buf) */ }
 
 bool ok;
-auto md = MatchData.createFromPattern(re, ok);          // one per (thread, regex): reuse it
-for (auto m = md.matches("a=1 B=22"w); !m.empty; m.popFront())
+auto md = MatchData.create(ok);                         // one per thread, for any regex: reuse it
+for (auto m = md.matches(re, "a=1 B=22"w); !m.empty; m.popFront())
 {
     auto whole = m.front;                    // Capture{begin, end, participated}
     auto value = md.group(2);
-// md.match(text) is pcre2_match; matchLossy / matchesLossy read lone surrogates as U+FFFD (see below)
+// md.match(re, text) is pcre2_match; matchLossy / matchesLossy read lone surrogates as U+FFFD (see below)
 }
+immutable forThreads = Regex.compile(`ERROR`w, Flags.utf, err); // compile is pure: immutable at once, for any thread
 // MatchStatus: match, noMatch, matchLimit, depthLimit, heapLimit, jitStackLimit, badUtf, error, badOffset
 ```
 
@@ -50,19 +51,26 @@ for (auto m = md.matches("a=1 B=22"w); !m.empty; m.popFront())
 - `MatchData.matches` runs the first search inside the call: for an invalid subject the range comes back **empty**
   with `status == MatchStatus.badUtf` before any element; the same holds for limit stops (`status` tells which).
 - `Regex.id` is a process-unique number of a compiled pattern (copies share it), usable as a key for a per-thread
-  cache of `MatchData`. `Regex`'s postblit and destructor, and `MatchData`'s destructor, are `pure nothrow @nogc`,
-  so `pure` code can hold them by value.
+  cache of `MatchData`. `Regex.compile`, `Regex`'s copy constructors and destructor, and `MatchData`'s destructor
+  are `pure nothrow @nogc`, so `pure` code can hold them by value.
+- **Qualified copies.** A `Regex` copies into and out of `const`, `immutable` and `shared`; `compile` is `pure`, so
+  `immutable re = Regex.compile(...)` works. `immutable` is the way to give a regex to other threads (it converts to
+  the `const` the matching calls take). `std.concurrency`'s `spawn` and `send` do not take it: Phobos cannot pass a
+  struct with a destructor to `spawn`, and `Variant` does not support copy constructors. A struct that holds a
+  `Regex` copies as usual, but into `immutable` only if it has its own copy constructor or is made by a `pure`
+  function.
 - **Names** follow the C functions without the `pcre2_` prefix: `match`, `getErrorMessage`, `getStartchar`,
   `substringNumberFromName`, `createFromPattern`, `config`. Extras built on them add a suffix (`matchLossy`,
-  `matchesLossy`). The earlier names (`search`, `errorMessage`, `badUtfOffset`, `groupIndex`, `create`) remain as aliases.
+  `matchesLossy`). The names of 0.1.0 (`search`, `errorMessage`, `badUtfOffset`, `groupIndex`) are gone since 0.2.0.
 - **One `MatchData` per thread, for any number of regexes.** `MatchData.create(ok)` (or `create(groups, ok)`; default 16
-  groups to start with) makes a scratch that is not tied to a `Regex`; give the regex to each call:
+  groups to start with; `createFromPattern(re, ok)` sizes it for `re`, as `pcre2_match_data_create_from_pattern`
+  does) makes a scratch that is not tied to a `Regex`; give the regex to each call:
   `md.match(re, text)`, `md.matches(re, text)`, `md.matchLossy(re, text)`, `md.matchesLossy(re, text)`. Before a call it
   takes the limits of `re`, grows its ovector if `re` has more groups, and makes the JIT stack when the first JIT
   pattern comes. Switching regexes costs a few stores, so no cache of scratches is needed. The `Regex` must stay alive
   while a range over it is used (the `MatchData` keeps no reference; the groups are plain offsets); a range ends with
-  `MatchStatus.error` if another regex is used with the same `MatchData` meanwhile. The calls without a regex
-  (`createFromPattern(re, ok)` and `md.match(text)`) work as before.
+  `MatchStatus.error` if another regex is used with the same `MatchData` meanwhile. (The calls without a regex,
+  `md.match(text)` and the like, are gone since 0.2.0.)
 - `matchLossy` / `matchesLossy`: like `match` / `matches`, but a lone surrogate is read as U+FFFD, an ordinary character
   (`.` and `[^a]` take it). The text is copied only if it is not valid UTF-16, into a buffer kept in the `MatchData`
   (still `@nogc`); offsets are those of your text. Use `Flags.matchInvalidUtf` instead for PCRE2's own rule, where an

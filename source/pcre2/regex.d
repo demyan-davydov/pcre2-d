@@ -88,9 +88,6 @@ const(char)[] getErrorMessage(int code, char[] buf) nothrow @nogc @trusted
     return buf[0 .. i];
 }
 
-/// Former name of `getErrorMessage`.
-alias errorMessage = getErrorMessage;
-
 /// What `config` asks about the linked PCRE2 library (`PCRE2_CONFIG_*`).
 enum ConfigWhat : uint
 {
@@ -150,15 +147,31 @@ private void releasePayload(Payload* pl) nothrow @nogc @trusted
 
 private alias PurePayloadFn = void function(Payload*) pure nothrow @nogc;
 private alias PureMatchDataFn = void function(MatchData*) pure nothrow @nogc;
+private alias PureCompileFn = Regex function(const(wchar)[], Flags, out CompileError, Limits) pure nothrow @nogc;
+
+// The type a `Regex` holds its payload by: declared without a body, so the compiler sees no fields behind the
+// pointer. A `pure` copy constructor or `compile` then counts as making a unique value, which converts to
+// `immutable` or `shared`; through a `Payload*` the compiler would see the pointers inside and refuse.
+private struct PayloadHandle;
 
 /// Compiled pattern. Copying shares the compiled code (atomic refcount).
 struct Regex
 {
-    private Payload* p;
+    private PayloadHandle* h;
+
+    private inout(Payload)* p() inout pure nothrow @nogc @trusted { return cast(inout(Payload)*) h; }
 
     /// Compiles `pattern`. On failure returns an empty `Regex` (`!re.valid`) and fills `err`.
+    /// It is `pure` (the allocations and the process-unique `id` are not observable through the type system, as
+    /// with the copies), so its result converts to `immutable` at once: `immutable re = Regex.compile(...)`.
     static Regex compile(const(wchar)[] pattern, Flags flags, out CompileError err,
-        Limits limits = Limits.init) nothrow @nogc @trusted
+        Limits limits = Limits.init) pure nothrow @nogc @trusted
+    {
+        return (cast(PureCompileFn) &compileImpure)(pattern, flags, err, limits);
+    }
+
+    private static Regex compileImpure(const(wchar)[] pattern, Flags flags, out CompileError err,
+        Limits limits) nothrow @nogc @trusted
     {
         uint opts = 0;
         if (flags & Flags.caseless) opts |= PCRE2_CASELESS;
@@ -202,19 +215,74 @@ struct Regex
         if (!(flags & Flags.noJit) && libraryHasJit())
             pl.jit = pcre2_jit_compile_16(code, PCRE2_JIT_COMPLETE) == 0; // else: interpreter fallback
         Regex r;
-        r.p = pl;
+        r.h = cast(PayloadHandle*) pl;
         return r;
     }
 
-    this(this) pure nothrow @nogc @trusted
+    /// Copies share the payload, whatever the qualifiers of the source and of the copy: the payload is not changed
+    /// after `compile` but for its atomic count of references, so a mutable, const, immutable or shared `Regex` all
+    /// denote the same immutable pattern. `immutable` is the one to give to other threads (it is implicitly shared
+    /// and converts to the `const` the matching calls take); `shared` copies are allowed for completeness.
+    /// The constructors differ by the source only: being `pure`, each makes a copy of any qualifier.
+    this(ref return scope const Regex rhs) pure nothrow @nogc @trusted
     {
-        if (p) (cast(PurePayloadFn) &retainPayload)(p);
+        h = cast(PayloadHandle*) retained(rhs.p);
+    }
+    /// ditto
+    this(ref return scope immutable Regex rhs) pure nothrow @nogc @trusted
+    {
+        h = cast(PayloadHandle*) retained(rhs.p);
+    }
+    /// ditto
+    this(ref return scope const shared Regex rhs) pure nothrow @nogc @trusted
+    {
+        h = cast(PayloadHandle*) retained(cast(const(Payload)*) rhs.h);
+    }
+
+    /// Assignment from a `Regex` of any qualifier (the generated one would take only a mutable source).
+    ref Regex opAssign(Regex rhs) return pure nothrow @nogc @trusted
+    {
+        auto old = h;
+        h = rhs.h;
+        rhs.h = old; // the destructor of `rhs` releases the old pattern
+        return this;
+    }
+    /// ditto
+    ref Regex opAssign(ref return scope const Regex rhs) return pure nothrow @nogc @trusted
+    {
+        return replacedBy(rhs.p);
+    }
+    /// ditto
+    ref Regex opAssign(ref return scope immutable Regex rhs) return pure nothrow @nogc @trusted
+    {
+        return replacedBy(rhs.p);
+    }
+    /// ditto
+    ref Regex opAssign(ref return scope const shared Regex rhs) return pure nothrow @nogc @trusted
+    {
+        return replacedBy(cast(const(Payload)*) rhs.h);
+    }
+
+    // Takes a reference on `pl` before it drops the old one, so assigning a `Regex` to itself is safe
+    private ref Regex replacedBy(const(Payload)* pl) return pure nothrow @nogc @trusted
+    {
+        auto old = h;
+        h = cast(PayloadHandle*) retained(pl);
+        if (old) (cast(PurePayloadFn) &releasePayload)(cast(Payload*) old);
+        return this;
+    }
+
+    private static Payload* retained(const(Payload)* pl) pure nothrow @nogc @trusted
+    {
+        auto mutable = cast(Payload*) pl;
+        if (mutable) (cast(PurePayloadFn) &retainPayload)(mutable);
+        return mutable;
     }
 
     ~this() pure nothrow @nogc @trusted
     {
-        if (p) (cast(PurePayloadFn) &releasePayload)(p);
-        p = null;
+        if (h) (cast(PurePayloadFn) &releasePayload)(cast(Payload*) h);
+        h = null;
     }
 
     /// Process-unique number of the compiled pattern (copies share it; never 0, 0 if `!valid`).
@@ -245,9 +313,6 @@ struct Regex
         return -1;
     }
 
-    /// Former name of `substringNumberFromName`.
-    alias groupIndex = substringNumberFromName;
-
     /// Number of named groups, and the i-th (in table order, i.e. sorted by name) name / group number.
     @property uint namedGroupCount() const pure nothrow @nogc @safe { return p ? p.nameCount : 0; }
 
@@ -271,17 +336,12 @@ struct Regex
 /// Matching scratch of one thread: match data (the ovector), match context and, for JIT patterns, a JIT stack.
 /// Creating it is the expensive part of matching, so keep one per thread and reuse it.
 ///
-/// Two ways to use it:
-/// * unbound: `MatchData.create(ok)` (or `create(groups, ok)`); give the `Regex` to each
-///   call: `md.match(re, text)`. One `MatchData` serves every `Regex` of the thread: before a call it takes
-///   the limits of `re` and grows its ovector if `re` has more groups.
-/// * bound to one `Regex`: `MatchData.createFromPattern(re, ok)`; then `md.match(text)`. It keeps `re` alive.
+/// It is not tied to a `Regex`: make it by `MatchData.create(ok)` (or `create(groups, ok)`, or `createFromPattern(re,
+/// ok)` to size it for `re`) and give the `Regex` to each call: `md.match(re, text)`. One `MatchData` serves every
+/// `Regex` of the thread: before a call it takes the limits of `re` and grows its ovector if `re` has more groups.
 ///
-/// The results (`group`, `groupCount`) are those of the last call. A `Regex` given to an unbound `MatchData`
-/// must stay alive while a range over it is used; it need not live between calls (the `MatchData` keeps no
-/// reference). The calls without a `Regex` (`match(text)`, `matches(text)`, `matchLossy(text)`, ...) need a
-/// scratch made by `createFromPattern`: on an unbound one they return `MatchStatus.error` (`errorCode ==
-/// PCRE2_ERROR_NULL`), although `valid` is true (it only says that the scratch has storage).
+/// The results (`group`, `groupCount`) are those of the last call. The `Regex` must stay alive while a range over
+/// it is used; it need not live between calls (the `MatchData` keeps no reference).
 ///
 /// The ovector only grows: a scratch that met a regex with many groups keeps that size (16 bytes per group, at most
 /// about 1 MB) for its whole life. The groups belong to the last call: a range's `front` shows the current match
@@ -290,7 +350,6 @@ struct MatchData
 {
     private
     {
-        Payload* bound; // owned reference of the Regex this MatchData was created for (null: unbound)
         pcre2_match_data_16* md;
         pcre2_match_context_16* mc;
         pcre2_jit_stack_16* stack; // made when a JIT-compiled pattern is first used
@@ -312,24 +371,25 @@ struct MatchData
         size_t fixGen; // bumped every time the repair buffer is rewritten; ranges over it check it
     }
 
-    version (unittest)
+    version (PCRE2D_TestHooks)
     {
-        /// Test only (unittest builds): calls where PCRE2 validated the subject as UTF-16. The tests read it to
-        /// see that the fast path of `matchLossy` / `matchesLossy` (no check for a text without surrogates) is
-        /// taken, which their answers alone cannot show.
+        /// Test only: calls where PCRE2 validated the subject as UTF-16. The tests read it to see that the fast
+        /// path of `matchLossy` / `matchesLossy` (no check for a text without surrogates) is taken, which their
+        /// answers alone cannot show. Only the `unittest` configuration of this package sets `PCRE2D_TestHooks`:
+        /// a dependent's build, unittest or not, has neither the field nor the count.
         size_t utfChecks;
     }
 
     @disable this(this);
 
-    /// Creates an unbound scratch with room for 16 groups (the ovector grows by itself when a `Regex` with more
+    /// Creates a scratch with room for 16 groups (the ovector grows by itself when a `Regex` with more
     /// groups is used). `ok` is false on out-of-memory. As in every `create`, `ok` comes last.
     static MatchData create(out bool ok) nothrow @nogc @trusted
     {
         return create(16, ok);
     }
 
-    /// Creates an unbound scratch whose ovector holds `ovectorGroups` groups (group 0 included).
+    /// Creates a scratch whose ovector holds `ovectorGroups` groups (group 0 included).
     static MatchData create(uint ovectorGroups, out bool ok) nothrow @nogc @trusted
     {
         MatchData m;
@@ -345,28 +405,17 @@ struct MatchData
         return m;
     }
 
-    /// Creates scratch bound to `re` (keeps `re` alive). Returns false in `ok` on out-of-memory.
-    /// (`pcre2_match_data_create_from_pattern`, plus the match context and the JIT stack)
+    /// Creates a scratch whose ovector holds the groups of `re`, as `pcre2_match_data_create_from_pattern` does: it
+    /// only sizes the scratch, which then serves any `Regex` like one from `create`. `ok` is false if `re` is not
+    /// valid or on out-of-memory.
     static MatchData createFromPattern(ref const Regex re, out bool ok) nothrow @nogc @trusted
     {
-        MatchData m;
-        ok = false;
-        if (!re.valid) return m;
-        auto pl = cast(Payload*) re.payload;
-        bool made;
-        m = create(pl.captureCount + 1, made);
-        if (!made) return m;
-        if (m.usePayload(pl) != 0) { m.release(); return m; }
-        retainPayload(pl);
-        m.bound = pl;
-        ok = true;
-        return m;
-    }
-
-    /// Same as `createFromPattern`.
-    static MatchData create(ref const Regex re, out bool ok) nothrow @nogc @trusted
-    {
-        return createFromPattern(re, ok);
+        if (!re.valid)
+        {
+            ok = false;
+            return MatchData.init;
+        }
+        return create(re.captureCount + 1, ok);
     }
 
     ~this() pure nothrow @nogc @trusted
@@ -377,8 +426,6 @@ struct MatchData
     private static void destroyMatchData(MatchData* m) nothrow @nogc @trusted
     {
         m.release();
-        if (m.bound) releasePayload(m.bound);
-        m.bound = null;
     }
 
     private void release() nothrow @nogc @trusted
@@ -442,14 +489,7 @@ struct MatchData
         return MatchStatus.error;
     }
 
-    /// Matches `subject` from code unit offset `start` (`pcre2_match`) with the `Regex` this scratch was created
-    /// for. Groups are then available.
-    MatchStatus match(const(wchar)[] subject, size_t start = 0) nothrow @nogc @trusted
-    {
-        return matchWith(bound, subject, start);
-    }
-
-    /// Same, with the `Regex` given to the call (any `MatchData` works with any `Regex`).
+    /// Matches `subject` with `re` from code unit offset `start` (`pcre2_match`). Groups are then available.
     MatchStatus match(ref const Regex re, const(wchar)[] subject, size_t start = 0) nothrow @nogc @trusted
     {
         return matchWith(cast(Payload*) re.payload, subject, start);
@@ -462,9 +502,6 @@ struct MatchData
             return failedUse(used);
         return run(subject, start, (curNoUtfCheck && !(curOptions & PCRE2_MATCH_INVALID_UTF)) ? PCRE2_NO_UTF_CHECK : 0);
     }
-
-    /// Former name of `match`.
-    alias search = match;
 
     private MatchStatus run(const(wchar)[] subject, size_t start, uint opts) nothrow @nogc @trusted
     {
@@ -487,7 +524,7 @@ struct MatchData
         rc = (curJit && (opts & PCRE2_NO_UTF_CHECK) && !(curOptions & PCRE2_MATCH_INVALID_UTF))
             ? pcre2_jit_match_16(curCode, s, subject.length, start, opts, md, mc)
             : pcre2_match_16(curCode, s, subject.length, start, opts, md, mc);
-        version (unittest)
+        version (PCRE2D_TestHooks)
             if ((curOptions & PCRE2_UTF) && !(opts & PCRE2_NO_UTF_CHECK) && !(curOptions & PCRE2_MATCH_INVALID_UTF))
                 ++utfChecks;
         err = 0;
@@ -514,9 +551,6 @@ struct MatchData
 
     /// After `MatchStatus.badUtf`: code unit offset of the offending unit (`pcre2_get_startchar`).
     @property size_t getStartchar() nothrow @nogc @trusted { return md ? pcre2_get_startchar_16(md) : 0; }
-
-    /// Same as `getStartchar`, under a name that says what it is used for.
-    alias badUtfOffset = getStartchar;
 
     /// Number of groups (including 0) the last call's regex has: `regex.captureCount + 1` (0 before the first call).
     @property uint groupCount() const pure nothrow @nogc @safe { return curId ? curCaptures + 1 : 0; }
@@ -547,12 +581,6 @@ struct MatchData
     /// the subject). A subject with no surrogate unit at all is known to be valid and matched without the UTF
     /// check of PCRE2 (through `pcre2_jit_match` for a JIT-compiled pattern); otherwise the check is made even
     /// if the regex was compiled with `noUtfCheck`, unlike `match`.
-    MatchStatus matchLossy(const(wchar)[] subject, size_t start = 0) nothrow @nogc @trusted
-    {
-        return matchLossyWith(bound, subject, start);
-    }
-
-    /// Same, with the `Regex` given to the call.
     MatchStatus matchLossy(ref const Regex re, const(wchar)[] subject, size_t start = 0) nothrow @nogc @trusted
     {
         return matchLossyWith(cast(Payload*) re.payload, subject, start);
@@ -580,13 +608,8 @@ struct MatchData
 
     /// `matches` that reads lone surrogates as U+FFFD, like `matchLossy`. The subject given to the range is
     /// the copy while one is needed. Another Lossy call on this `MatchData` rewrites that copy, so it ends the
-    /// range at once: the range becomes empty with `status == MatchStatus.error` (never a stale read).
-    Matches matchesLossy(const(wchar)[] subject, size_t start = 0) return nothrow @nogc @trusted
-    {
-        return matchesLossyWith(bound, subject, start);
-    }
-
-    /// Same, with the `Regex` given to the call (it must stay alive while the range is used).
+    /// range at once: the range becomes empty with `status == MatchStatus.error` (never a stale read). `re` must
+    /// stay alive while the range is used.
     Matches matchesLossy(ref const Regex re, const(wchar)[] subject, size_t start = 0) return nothrow @nogc @trusted
     {
         return matchesLossyWith(cast(Payload*) re.payload, subject, start);
@@ -684,12 +707,7 @@ struct MatchData
     /// subject is validated once; later steps skip the check (not with `Flags.matchInvalidUtf`, see there). A limit
     /// stop (`matchLimit`, ...) is reported the same way: an empty range or a range that ends early, with that
     /// `status`. Using another `Regex` with this `MatchData` while a range is open ends the range with `error`.
-    Matches matches(const(wchar)[] subject, size_t start = 0) return nothrow @nogc @trusted
-    {
-        return matchesWith(bound, subject, start);
-    }
-
-    /// Same, with the `Regex` given to the call (it must stay alive while the range is used).
+    /// `re` must stay alive while the range is used.
     Matches matches(ref const Regex re, const(wchar)[] subject, size_t start = 0) return nothrow @nogc @trusted
     {
         return matchesWith(cast(Payload*) re.payload, subject, start);

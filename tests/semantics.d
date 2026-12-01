@@ -39,7 +39,7 @@ private long[2] find(const(wchar)[] pat, const(wchar)[] subj, Flags f = Flags.ut
         assert(jitOff == Flags.none || !re.jitEnabled);
         auto md = scratch(re);
         long[2] cur = [-1, -1];
-        if (md.match(subj) == MatchStatus.match)
+        if (md.match(re, subj) == MatchStatus.match)
             cur = [cast(long) md.group(0).begin, cast(long) md.group(0).end];
         assert(jitOff == Flags.none || cur == res, "JIT and interpreter disagree");
         res = cur;
@@ -103,7 +103,7 @@ unittest
         auto re = mk(`(a)|(b)(c*)(?<tail>d)?`w, Flags.utf | jitOff);
         assert(re.captureCount == 4);
         auto md = scratch(re);
-        assert(md.match("xb"w) == MatchStatus.match);
+        assert(md.match(re, "xb"w) == MatchStatus.match);
         assert(md.group(0) == Capture(1, 2, true));
         assert(!md.group(1).participated); // group 1 did not participate
         assert(md.group(2) == Capture(1, 2, true));
@@ -111,7 +111,7 @@ unittest
         assert(!md.group(4).participated);
         assert(re.substringNumberFromName("tail"w) == 4);
         assert(re.substringNumberFromName("nope"w) == -1);
-        assert(md.match("bccd"w) == MatchStatus.match);
+        assert(md.match(re, "bccd"w) == MatchStatus.match);
         assert(md.group(re, "tail"w) == Capture(3, 4, true));
         assert(re.namedGroupCount == 1);
         uint num;
@@ -141,11 +141,11 @@ unittest
     {
         auto re = mk(`b`w, Flags.utf | jitOff);
         auto md = scratch(re);
-        assert(md.match(s[]) == MatchStatus.badUtf);
+        assert(md.match(re, s[]) == MatchStatus.badUtf);
         assert(md.getStartchar == 1);
-        assert(md.match(t[]) == MatchStatus.badUtf);
+        assert(md.match(re, t[]) == MatchStatus.badUtf);
         // valid pair is fine
-        assert(md.match("a😀b"w) == MatchStatus.match);
+        assert(md.match(re, "a😀b"w) == MatchStatus.match);
         assert(md.group(0) == Capture(3, 4, true));
     }
 }
@@ -155,9 +155,9 @@ unittest
 {
     auto re = mk(`é+`w, Flags.utf);
     auto md = scratch(re);
-    assert(md.match("😀ééé"w) == MatchStatus.match);
+    assert(md.match(re, "😀ééé"w) == MatchStatus.match);
     assert(md.group(0) == Capture(2, 5, true));
-    assert(md.match("éxé"w, 1) == MatchStatus.match);
+    assert(md.match(re, "éxé"w, 1) == MatchStatus.match);
     assert(md.group(0).begin == 2);
 }
 
@@ -170,7 +170,7 @@ unittest
         auto md = scratch(re);
         size_t n;
         size_t[3] begins;
-        auto r = md.matches("a1bb22ccc333"w);
+        auto r = md.matches(re, "a1bb22ccc333"w);
         for (; !r.empty; r.popFront())
         {
             begins[n++] = r.front.begin;
@@ -181,7 +181,7 @@ unittest
         auto re2 = mk(`x*`w, Flags.utf | jitOff);
         auto md2 = scratch(re2);
         size_t count;
-        for (auto q = md2.matches("axxb😀"w); !q.empty; q.popFront()) ++count;
+        for (auto q = md2.matches(re2, "axxb😀"w); !q.empty; q.popFront()) ++count;
         // empty at 0, "xx" at 1, empty at 3, empty at 4, empty at 6
         assert(count == 5);
     }
@@ -193,7 +193,7 @@ unittest
     wchar[3] s = ['a', 0xD800, 'a'];
     auto re = mk(`a`w, Flags.utf);
     auto md = scratch(re);
-    auto r = md.matches(s[]);
+    auto r = md.matches(re, s[]);
     assert(r.empty && r.status == MatchStatus.badUtf);
 }
 
@@ -209,11 +209,11 @@ unittest
         auto re = Regex.compile(`(a+)+$`w, Flags.utf | jitOff, e, Limits(10_000, 10_000, 20_000_000));
         assert(re.valid);
         auto md = scratch(re);
-        auto st = md.match(bad[]);
+        auto st = md.match(re, bad[]);
         assert(st == MatchStatus.matchLimit, "catastrophic backtracking must hit the match limit");
         assert(md.errorCode == PCRE2_ERROR_MATCHLIMIT);
         // the same scratch still works afterwards
-        assert(md.match(subj[]) == MatchStatus.match);
+        assert(md.match(re, subj[]) == MatchStatus.match);
     }
 }
 
@@ -225,11 +225,11 @@ unittest
     auto re = Regex.compile(nested, Flags.utf | Flags.noJit, e, Limits(10_000_000, 3, 20_000_000));
     assert(re.valid);
     auto md = scratch(re);
-    assert(md.match("a"w) == MatchStatus.depthLimit);
+    assert(md.match(re, "a"w) == MatchStatus.depthLimit);
     assert(md.errorCode == PCRE2_ERROR_DEPTHLIMIT);
     auto re2 = Regex.compile(nested, Flags.utf | Flags.noJit, e);
     auto md2 = scratch(re2);
-    assert(md2.match("a"w) == MatchStatus.match);
+    assert(md2.match(re2, "a"w) == MatchStatus.match);
 }
 
 @("JIT availability is reported and the interpreter is a working fallback")
@@ -241,7 +241,7 @@ unittest
     assert(a.jitEnabled == libraryHasJit() || !a.jitEnabled); // JIT may fail at runtime (e.g. no W^X permission)
     assert(!b.jitEnabled);
     auto md = scratch(b);
-    assert(md.match("baa"w) == MatchStatus.match && md.group(0) == Capture(1, 3, true));
+    assert(md.match(b, "baa"w) == MatchStatus.match && md.group(0) == Capture(1, 3, true));
     version (unittest) printf("JIT in this build: %d\n", cast(int) a.jitEnabled);
 }
 
@@ -267,10 +267,10 @@ unittest
             bool good = true;
             foreach (k; 0 .. 20_000)
             {
-                if (md.match("abc 123-x def"w) != MatchStatus.match || md.group(0) != Capture(4, 8, true)
+                if (md.match(local, "abc 123-x def"w) != MatchStatus.match || md.group(0) != Capture(4, 8, true)
                     || md.group(1) != Capture(4, 7, true))
                     good = false;
-                if (md.match("abc 123-y"w) != MatchStatus.noMatch)
+                if (md.match(local, "abc 123-y"w) != MatchStatus.noMatch)
                     good = false;
             }
             if (good) atomicOp!"+="(okCount, 1);
@@ -295,7 +295,7 @@ unittest
         auto md = MatchData.createFromPattern(re, ok);
         assert(ok);
         size_t n;
-        for (auto r = md.matches("a@b c@d x"w); !r.empty; r.popFront())
+        for (auto r = md.matches(re, "a@b c@d x"w); !r.empty; r.popFront())
             ++n;
         assert(n == 2);
         char[128] buf;
@@ -329,24 +329,24 @@ unittest
         // default: badUtf, before the first element
         auto plain = mk(`ok`w, Flags.utf | jitOff);
         auto md0 = scratch(plain);
-        auto r0 = md0.matches(subj);
+        auto r0 = md0.matches(plain, subj);
         assert(r0.empty && r0.status == MatchStatus.badUtf);
         assert(md0.getStartchar == 3);
 
         auto re = mk(`ok`w, Flags.utf | Flags.matchInvalidUtf | jitOff);
         auto md = scratch(re);
         size_t[2][] all;
-        auto r = md.matches(subj);
+        auto r = md.matches(re, subj);
         for (; !r.empty; r.popFront())
             all ~= [r.front.begin, r.front.end];
         assert(r.status == MatchStatus.noMatch);
         assert(all == [[0, 2], [5, 7]]);
-        assert(md.match(subj) == MatchStatus.match);
+        assert(md.match(re, subj) == MatchStatus.match);
 
         auto dots = mk(`.`w, Flags.utf | Flags.matchInvalidUtf | jitOff);
         auto md2 = scratch(dots);
         size_t[2][] dotPairs;
-        for (auto q = md2.matches("a"w ~ high ~ "b"w); !q.empty; q.popFront())
+        for (auto q = md2.matches(dots, "a"w ~ high ~ "b"w); !q.empty; q.popFront())
             dotPairs ~= [q.front.begin, q.front.end];
         assert(dotPairs == [[0, 1], [2, 3]], "an invalid unit matches nothing; offsets are the original ones");
     }
@@ -372,7 +372,7 @@ unittest
 
     static Holder make(Holder h) pure nothrow @nogc @safe
     {
-        Holder copy = h; // postblit
+        Holder copy = h; // copy constructor
         return copy; // destructors of temporaries
     }
 
@@ -387,20 +387,14 @@ unittest
     useMatchData(MatchData.createFromPattern(h.re, ok));
 }
 
-@("the former names stay as aliases")
+@("getErrorMessage and config answer as the C functions")
 unittest
 {
-    auto re = mk(`(?<k>a)`w, Flags.utf);
-    auto md = scratch(re);
-    assert(md.search("xa"w) == MatchStatus.match);
-    assert(re.groupIndex("k"w) == 1);
     CompileError e;
     char[64] buf;
     Regex.compile(`(`w, Flags.utf, e);
-    assert(errorMessage(e.code, buf[]) == getErrorMessage(e.code, buf[]));
-    bool ok;
-    auto md2 = MatchData.create(re, ok);
-    assert(ok && libraryHasJit() == (config(ConfigWhat.jit) == 1));
+    assert(getErrorMessage(e.code, buf[]).length > 0);
+    assert(libraryHasJit() == (config(ConfigWhat.jit) == 1));
     assert(config(ConfigWhat.unicode) == 1);
 }
 
@@ -414,34 +408,34 @@ unittest
         auto re = mk(`ok`w, Flags.utf | jitOff);
         auto md = scratch(re);
         size_t[2][] all;
-        auto r = md.matchesLossy(subj);
+        auto r = md.matchesLossy(re, subj);
         for (; !r.empty; r.popFront())
             all ~= [r.front.begin, r.front.end];
         assert(r.status == MatchStatus.noMatch);
         assert(all == [[0, 2], [5, 7]]);
 
-        assert(md.matchLossy(subj) == MatchStatus.match);
+        assert(md.matchLossy(re, subj) == MatchStatus.match);
         assert(md.group(0) == Capture(0, 2, true));
-        assert(md.matchLossy(subj, 3) == MatchStatus.match);
+        assert(md.matchLossy(re, subj, 3) == MatchStatus.match);
         assert(md.group(0) == Capture(5, 7, true));
 
         // U+FFFD is an ordinary character: `.` takes the lone surrogate (not so with matchInvalidUtf)
         auto dot = mk(`^a.b$`w, Flags.utf | jitOff);
         auto md2 = scratch(dot);
-        assert(md2.match("a"w ~ high ~ "b"w) == MatchStatus.badUtf);
-        assert(md2.matchLossy("a"w ~ high ~ "b"w) == MatchStatus.match);
+        assert(md2.match(dot, "a"w ~ high ~ "b"w) == MatchStatus.badUtf);
+        assert(md2.matchLossy(dot, "a"w ~ high ~ "b"w) == MatchStatus.match);
         assert(md2.group(0) == Capture(0, 3, true));
-        assert(md2.matchLossy("a"w ~ low ~ "b"w) == MatchStatus.match);
+        assert(md2.matchLossy(dot, "a"w ~ low ~ "b"w) == MatchStatus.match);
         // a valid pair next to broken ones stays a pair
-        assert(md2.matchLossy("a😀b"w) == MatchStatus.match && md2.group(0).end == 4);
+        assert(md2.matchLossy(dot, "a😀b"w) == MatchStatus.match && md2.group(0).end == 4);
         auto dots = mk(`^.{3}$`w, Flags.utf | jitOff);
         auto md3 = scratch(dots);
-        assert(md3.matchLossy("a"w ~ high ~ high ~ low ~ "b"w) == MatchStatus.noMatch); // a, FFFD, pair, b = 4 chars
-        assert(md3.matchLossy("a"w ~ low ~ low) == MatchStatus.match); // a, FFFD, FFFD
+        assert(md3.matchLossy(dots, "a"w ~ high ~ high ~ low ~ "b"w) == MatchStatus.noMatch); // a, FFFD, pair, b = 4 chars
+        assert(md3.matchLossy(dots, "a"w ~ low ~ low) == MatchStatus.match); // a, FFFD, FFFD
 
         auto inv = mk(`^a.b$`w, Flags.utf | Flags.matchInvalidUtf | jitOff);
         auto md4 = scratch(inv);
-        assert(md4.match("a"w ~ high ~ "b"w) == MatchStatus.noMatch); // an invalid unit matches nothing
+        assert(md4.match(inv, "a"w ~ high ~ "b"w) == MatchStatus.noMatch); // an invalid unit matches nothing
     }
 }
 
@@ -454,11 +448,11 @@ unittest
     auto re = mk(`(a+)+b`w, Flags.utf);
     auto md = scratch(re);
     const text = ("a".replicate(5000) ~ "!b").to!wstring;
-    assert(md.matchLossy(text) == MatchStatus.matchLimit);
-    auto r = md.matchesLossy(text);
+    assert(md.matchLossy(re, text) == MatchStatus.matchLimit);
+    auto r = md.matchesLossy(re, text);
     assert(r.empty && r.status == MatchStatus.matchLimit);
     const withBad = ("a".replicate(5000) ~ "!b").to!wstring ~ cast(wchar) 0xD800;
-    r = md.matchesLossy(withBad);
+    r = md.matchesLossy(re, withBad);
     assert(r.empty && r.status == MatchStatus.matchLimit);
 }
 
@@ -471,7 +465,7 @@ unittest
         auto re = mk(`.`w, Flags.utf | Flags.matchInvalidUtf | Flags.noUtfCheck | jitOff);
         auto md = scratch(re);
         size_t[2][] all;
-        for (auto r = md.matches("a"w ~ high ~ "b"w); !r.empty; r.popFront())
+        for (auto r = md.matches(re, "a"w ~ high ~ "b"w); !r.empty; r.popFront())
             all ~= [r.front.begin, r.front.end];
         assert(all == [[0, 1], [2, 3]]);
     }
@@ -506,7 +500,7 @@ unittest
         t.join();
     bool ok;
     auto md = MatchData.createFromPattern(re, ok);
-    assert(ok && md.match("caab"w) == MatchStatus.match && md.group(0) == Capture(1, 3, true));
+    assert(ok && md.match(re, "caab"w) == MatchStatus.match && md.group(0) == Capture(1, 3, true));
 }
 
 @("an invalid Regex or MatchData gives values, not a null dereference")
@@ -520,12 +514,15 @@ unittest
 
     MatchData blank;
     assert(!blank.valid && blank.groupCount == 0 && blank.getStartchar == 0);
-    assert(blank.match("a"w) == MatchStatus.error && blank.errorCode == PCRE2_ERROR_NULL);
-    assert(blank.matchLossy("a"w) == MatchStatus.error);
-    auto r = blank.matches("a"w);
+    assert(blank.match(none, "a"w) == MatchStatus.error && blank.errorCode == PCRE2_ERROR_NULL);
+    assert(blank.matchLossy(none, "a"w) == MatchStatus.error);
+    auto r = blank.matches(none, "a"w);
     assert(r.empty && r.status == MatchStatus.error);
-    auto r2 = blank.matchesLossy("a"w);
+    auto r2 = blank.matchesLossy(none, "a"w);
     assert(r2.empty && r2.status == MatchStatus.error);
+    bool ok = true;
+    auto fromNone = MatchData.createFromPattern(none, ok);
+    assert(!ok && !fromNone.valid);
     assert(!blank.group(0).participated);
 }
 
@@ -536,9 +533,9 @@ unittest
     {
         auto re = mk(`x`w, Flags.utf | jitOff);
         auto md = scratch(re);
-        assert(md.match("a😀x"w, 2) == MatchStatus.badOffset); // between the halves of the pair
-        assert(md.match("ab"w, 5) == MatchStatus.badOffset);
-        assert(md.match("a😀x"w, 3) == MatchStatus.match);
+        assert(md.match(re, "a😀x"w, 2) == MatchStatus.badOffset); // between the halves of the pair
+        assert(md.match(re, "ab"w, 5) == MatchStatus.badOffset);
+        assert(md.match(re, "a😀x"w, 3) == MatchStatus.match);
     }
 }
 
@@ -550,9 +547,9 @@ unittest
     {
         auto re = mk(`^a.b$`w, Flags.utf | Flags.noUtfCheck | jitOff);
         auto md = scratch(re);
-        assert(md.matchLossy("a"w ~ high ~ "b"w) == MatchStatus.match);
+        assert(md.matchLossy(re, "a"w ~ high ~ "b"w) == MatchStatus.match);
         assert(md.group(0) == Capture(0, 3, true));
-        auto r = md.matchesLossy("a"w ~ high ~ "b"w);
+        auto r = md.matchesLossy(re, "a"w ~ high ~ "b"w);
         assert(!r.empty && r.front == Capture(0, 3, true));
     }
 }
@@ -564,20 +561,20 @@ unittest
     auto re = mk(`a`w, Flags.utf);
     auto md = scratch(re);
     const text = "a"w ~ high ~ "a"w ~ high ~ "a"w;
-    auto r = md.matchesLossy(text);
+    auto r = md.matchesLossy(re, text);
     assert(!r.empty);
     size_t n;
     for (; !r.empty; r.popFront())
     {
         ++n;
         if (n == 1)
-            md.matchLossy("aaaaaaaaaaaaaaaaaaaaaaaa"w ~ high ~ "a"w); // longer: realloc, buffer rewritten
+            md.matchLossy(re, "aaaaaaaaaaaaaaaaaaaaaaaa"w ~ high ~ "a"w); // longer: realloc, buffer rewritten
     }
     assert(n == 1 && r.status == MatchStatus.error);
 
     // without interference the whole text is walked
     n = 0;
-    auto r2 = md.matchesLossy(text);
+    auto r2 = md.matchesLossy(re, text);
     for (; !r2.empty; r2.popFront())
         ++n;
     assert(n == 3 && r2.status == MatchStatus.noMatch);
@@ -590,10 +587,10 @@ unittest
     {
         auto re = mk(`.`w, Flags.utf | Flags.noUtfCheck | jitOff);
         auto md = scratch(re);
-        assert(md.match("a😀x"w, 2) == MatchStatus.badOffset);
-        assert(md.match("a😀x"w, 1) == MatchStatus.match && md.group(0) == Capture(1, 3, true));
-        assert(md.match("a😀x"w, 3) == MatchStatus.match && md.group(0) == Capture(3, 4, true));
-        assert(md.match("ab"w, 5) == MatchStatus.badOffset);
+        assert(md.match(re, "a😀x"w, 2) == MatchStatus.badOffset);
+        assert(md.match(re, "a😀x"w, 1) == MatchStatus.match && md.group(0) == Capture(1, 3, true));
+        assert(md.match(re, "a😀x"w, 3) == MatchStatus.match && md.group(0) == Capture(3, 4, true));
+        assert(md.match(re, "ab"w, 5) == MatchStatus.badOffset);
     }
 }
 
@@ -613,9 +610,9 @@ unittest
         wchar[3] bad = ['a', 0xD800, 'b'];
         foreach (round; 0 .. 3) // the first round grows the buffer, the others reuse it
         {
-            assert(md.matchLossy(bad[]) == MatchStatus.match);
+            assert(md.matchLossy(re, bad[]) == MatchStatus.match);
             size_t n;
-            for (auto r = md.matchesLossy(bad[]); !r.empty; r.popFront())
+            for (auto r = md.matchesLossy(re, bad[]); !r.empty; r.popFront())
                 ++n;
             assert(n == 1);
         }
@@ -633,19 +630,19 @@ unittest
     auto re = mk(`a`w, Flags.utf);
     auto md = scratch(re);
     const text = "a"w ~ high ~ "a"w ~ high ~ "a"w;
-    auto r = md.matchesLossy(text);
+    auto r = md.matchesLossy(re, text);
     size_t n;
     for (; !r.empty; r.popFront())
     {
         ++n;
-        assert(md.matchLossy("aaa"w) == MatchStatus.match); // valid text: no repair, no rewrite
+        assert(md.matchLossy(re, "aaa"w) == MatchStatus.match); // valid text: no repair, no rewrite
     }
     assert(n == 3 && r.status == MatchStatus.noMatch);
 
     // a plain `match` on another text does not rewrite the repair buffer either (it only changes the groups)
-    auto r2 = md.matchesLossy(text);
+    auto r2 = md.matchesLossy(re, text);
     assert(!r2.empty);
-    md.match("zzz"w);
+    md.match(re, "zzz"w);
     r2.popFront();
     assert(r2.status != MatchStatus.error);
 }
@@ -689,17 +686,17 @@ unittest
             // (text, begin, end) of the match, which lie in the text as it is
             foreach (t; [tuple(plain, 3, 8), tuple(paired, 6, 11), tuple(lone, 5, 10)])
             {
-                assert(md.matchLossy(t[0]) == MatchStatus.match);
+                assert(md.matchLossy(re, t[0]) == MatchStatus.match);
                 assert(md.group(0) == Capture(t[1], t[2], true));
-                auto r = md.matchesLossy(t[0]);
+                auto r = md.matchesLossy(re, t[0]);
                 assert(!r.empty && r.front == Capture(t[1], t[2], true));
                 r.popFront();
                 assert(r.empty && r.status == MatchStatus.noMatch);
-                assert(md.matchLossy(t[0], t[2]) == MatchStatus.noMatch);
+                assert(md.matchLossy(re, t[0], t[2]) == MatchStatus.noMatch);
             }
-            assert(md.matchLossy(""w) == MatchStatus.noMatch);
-            assert(md.matchLossy("ERROR"w, 5) == MatchStatus.noMatch);
-            assert(md.matchLossy("ERROR"w, 6) == MatchStatus.badOffset);
+            assert(md.matchLossy(re, ""w) == MatchStatus.noMatch);
+            assert(md.matchLossy(re, "ERROR"w, 5) == MatchStatus.noMatch);
+            assert(md.matchLossy(re, "ERROR"w, 6) == MatchStatus.badOffset);
         }
 }
 
@@ -714,21 +711,21 @@ unittest
             auto re = mk(`ERROR`w, flags | jitOff);
             auto md = scratch(re);
             const far = "x"w ~ high ~ " ........ ERROR"w;
-            assert(md.matchLossy(far, 6) == MatchStatus.match && md.group(0) == Capture(12, 17, true));
-            auto r = md.matchesLossy(far, 6);
+            assert(md.matchLossy(re, far, 6) == MatchStatus.match && md.group(0) == Capture(12, 17, true));
+            auto r = md.matchesLossy(re, far, 6);
             assert(!r.empty && r.front == Capture(12, 17, true));
 
             // inside the look-behind a lone surrogate is read, so it is repaired: `.` takes it
             auto lb = mk(`(?<=.)b`w, flags | jitOff);
             auto md2 = scratch(lb);
-            assert(md2.matchLossy(high ~ "b"w, 1) == MatchStatus.match && md2.group(0) == Capture(1, 2, true));
-            auto r2 = md2.matchesLossy(high ~ "b"w, 1);
+            assert(md2.matchLossy(lb, high ~ "b"w, 1) == MatchStatus.match && md2.group(0) == Capture(1, 2, true));
+            auto r2 = md2.matchesLossy(lb, high ~ "b"w, 1);
             assert(!r2.empty && r2.front == Capture(1, 2, true));
 
             // `\b` looks one character back as well
             auto wb = mk(`\bb`w, flags | jitOff);
             auto md3 = scratch(wb);
-            assert(md3.matchLossy(high ~ "b"w, 1) == MatchStatus.match);
+            assert(md3.matchLossy(wb, high ~ "b"w, 1) == MatchStatus.match);
         }
 }
 
@@ -745,30 +742,30 @@ unittest
             foreach (lone; [high, low])
             {
                 immutable wstring t = "a"w ~ lone;
-                assert(md.matchLossy(t, 2) == MatchStatus.match && md.group(0) == Capture(2, 2, true));
-                auto r = md.matchesLossy(t, 2);
+                assert(md.matchLossy(re, t, 2) == MatchStatus.match && md.group(0) == Capture(2, 2, true));
+                auto r = md.matchesLossy(re, t, 2);
                 assert(!r.empty && r.front == Capture(2, 2, true));
-                assert(md.matchLossy(t, 3) == MatchStatus.badOffset);
-                auto r2 = md.matchesLossy(t, 3);
+                assert(md.matchLossy(re, t, 3) == MatchStatus.badOffset);
+                auto r2 = md.matchesLossy(re, t, 3);
                 assert(r2.empty && r2.status == MatchStatus.badOffset);
             }
             // a surrogate at index 0, the look-behind from index 1 reads it
             auto lb = mk(`(?<=.)b`w, flags | jitOff);
             auto md2 = scratch(lb);
-            assert(md2.matchLossy(low ~ "b"w, 1) == MatchStatus.match && md2.group(0) == Capture(1, 2, true));
+            assert(md2.matchLossy(lb, low ~ "b"w, 1) == MatchStatus.match && md2.group(0) == Capture(1, 2, true));
             // empty text, start 0 and past the end
             auto any = mk(`x*`w, flags | jitOff);
             auto md3 = scratch(any);
-            assert(md3.matchLossy(""w) == MatchStatus.match && md3.group(0) == Capture(0, 0, true));
-            assert(md3.matchLossy(""w, 1) == MatchStatus.badOffset);
-            auto r3 = md3.matchesLossy(""w);
+            assert(md3.matchLossy(any, ""w) == MatchStatus.match && md3.group(0) == Capture(0, 0, true));
+            assert(md3.matchLossy(any, ""w, 1) == MatchStatus.badOffset);
+            auto r3 = md3.matchesLossy(any, ""w);
             assert(!r3.empty && r3.front == Capture(0, 0, true));
             r3.popFront();
             assert(r3.empty && r3.status == MatchStatus.noMatch);
         }
 }
 
-@("an unbound MatchData serves any number of regexes, growing its ovector")
+@("a MatchData serves any number of regexes, growing its ovector")
 unittest
 {
     import std.conv : to;
@@ -802,7 +799,7 @@ unittest
     }
 }
 
-@("an unbound MatchData applies the limits of each regex, and a JIT stack only when one is needed")
+@("a MatchData applies the limits of each regex, and a JIT stack only when one is needed")
 unittest
 {
     wchar[40] bad = 'a';
@@ -823,7 +820,7 @@ unittest
     }
 }
 
-@("an unbound MatchData: matches, matchLossy and matchesLossy take the regex too")
+@("matches, matchLossy and matchesLossy take the regex too")
 unittest
 {
     immutable wchar high = 0xD800;
@@ -876,7 +873,7 @@ unittest
     assert(n == 1 && r2.status == MatchStatus.error);
 }
 
-@("an unbound MatchData keeps no reference: the regex may die between calls, and an invalid one is an error")
+@("a MatchData keeps no reference: the regex may die between calls, and an invalid one is an error")
 unittest
 {
     bool ok;
@@ -908,12 +905,12 @@ unittest
     auto b = mk(`(b)(b)`w, Flags.utf);
     bool ok;
     auto md = MatchData.createFromPattern(a, ok);
-    assert(ok && md.match("xa"w) == MatchStatus.match && md.groupCount == 2);
+    assert(ok && md.match(a, "xa"w) == MatchStatus.match && md.groupCount == 2);
     assert(md.match(b, "xbb"w) == MatchStatus.match && md.groupCount == 3);
-    assert(md.match("xa"w) == MatchStatus.match && md.groupCount == 2 && md.group(1) == Capture(1, 2, true));
+    assert(md.match(a, "xa"w) == MatchStatus.match && md.groupCount == 2 && md.group(1) == Capture(1, 2, true));
 }
 
-@("the unbound API allocates nothing on the GC heap")
+@("matching with several regexes allocates nothing on the GC heap")
 unittest
 {
     import core.memory : GC;
@@ -1027,4 +1024,112 @@ unittest
             assert(md.matchLossy(re, lone) == MatchStatus.match && md.group(0) == Capture(5, 10, true));
             assert(md.utfChecks > before);
         }
+}
+
+@("a Regex is copied into immutable, shared and const and back; copies share the compiled pattern")
+unittest
+{
+    auto re = mk(`(\d+)`w, Flags.utf);
+    immutable Regex ir = re;
+    shared Regex sr = re;
+    const Regex cr = ir;
+    Regex fromImmutable = ir;
+    Regex fromShared = sr;
+    immutable Regex irFromShared = sr;
+    shared Regex srFromImmutable = ir;
+    Regex fromConst = cr;
+    assert(ir.id == re.id && cr.id == re.id && fromImmutable.id == re.id && fromShared.id == re.id && fromConst.id == re.id);
+    bool ok;
+    auto md = MatchData.create(ok);
+    assert(ok);
+    // an immutable Regex is a `const` one for matching: no overloads needed
+    assert(md.match(ir, "ab 12"w) == MatchStatus.match && md.group(1) == Capture(3, 5, true));
+    foreach (m; md.matchesLossy(irFromShared, "1 22"w)) {}
+    {
+        immutable Regex inner = re; // dies here: one reference less, the others still work
+    }
+    assert(md.match(re, "7"w) == MatchStatus.match && md.match(fromShared, "8"w) == MatchStatus.match);
+
+    // assignment: over an empty one, over another pattern, to itself; the counts stay right (no early free)
+    auto other = mk(`x`w, Flags.utf);
+    CompileError e2;
+    Regex slot;
+    slot = re;
+    slot = other;
+    slot = slot;
+    slot = ir;
+    slot = cr;
+    slot = sr;
+    slot = Regex.compile(`y`w, Flags.utf, e2); // an rvalue
+    assert(slot.valid && slot.id != re.id);
+    slot = ir;
+    assert(slot.id == re.id && other.valid);
+    assert(md.match(slot, "9"w) == MatchStatus.match && md.match(other, "x"w) == MatchStatus.match);
+}
+
+@("an immutable Regex made by compile is matched from other threads")
+unittest
+{
+    import core.atomic : atomicLoad, atomicOp;
+    import core.thread : Thread;
+
+    CompileError e;
+    immutable re = Regex.compile(`(\d+)`w, Flags.utf, e); // compile is pure: its result converts to immutable
+    assert(re.valid);
+    shared int good;
+    Thread[4] ths;
+    foreach (ref t; ths)
+    {
+        t = new Thread({
+            immutable mine = re; // a copy of an immutable Regex in another thread
+            bool ok;
+            auto md = MatchData.create(ok);
+            if (ok && md.match(mine, "ab 12"w) == MatchStatus.match && md.group(1) == Capture(3, 5, true))
+                atomicOp!"+="(good, 1);
+        });
+        t.start();
+    }
+    foreach (t; ths)
+        t.join();
+    assert(atomicLoad(good) == ths.length);
+}
+
+@("pure code makes an immutable Regex of a mutable or const one")
+unittest
+{
+    static immutable(Regex) freeze(ref const Regex re) pure nothrow @nogc @safe
+    {
+        immutable Regex copy = re;
+        return copy;
+    }
+
+    auto re = mk(`a`w, Flags.utf);
+    immutable frozen = freeze(re);
+    assert(frozen.valid && frozen.id == re.id);
+}
+
+@("createFromPattern only sizes the scratch, as pcre2_match_data_create_from_pattern does: it is not tied to the regex")
+unittest
+{
+    auto a = mk(`(a)(b)`w, Flags.utf);
+    auto b = mk(`(x)`w, Flags.utf);
+    bool ok;
+    auto md = MatchData.createFromPattern(a, ok);
+    assert(ok && md.valid && md.groupCount == 0, "no call yet: no groups");
+    assert(md.match(b, "x"w) == MatchStatus.match && md.groupCount == 2);
+    assert(md.match(a, "ab"w) == MatchStatus.match && md.groupCount == 3 && md.group(2) == Capture(1, 2, true));
+}
+
+@("the former names and the calls without a regex are gone")
+unittest
+{
+    static assert(!__traits(hasMember, MatchData, "search"));
+    static assert(!__traits(hasMember, MatchData, "badUtfOffset"));
+    static assert(!__traits(hasMember, Regex, "groupIndex"));
+    static assert(!__traits(compiles, errorMessage(0, null)));
+    static assert(!__traits(compiles, (ref Regex re, out bool ok) => MatchData.create(re, ok)));
+    static assert(!__traits(compiles, (ref MatchData m) => m.match("a"w)));
+    static assert(!__traits(compiles, (ref MatchData m) => m.matches("a"w)));
+    static assert(!__traits(compiles, (ref MatchData m) => m.matchLossy("a"w)));
+    static assert(!__traits(compiles, (ref MatchData m) => m.matchesLossy("a"w)));
 }

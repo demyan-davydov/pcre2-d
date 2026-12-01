@@ -93,7 +93,7 @@ private long[2] firstMatch(wstring pattern, wstring subject, Flags flags)
         auto md = MatchData.createFromPattern(re, ok);
         assert(ok);
         long[2] cur = [-1, -1];
-        const st = md.match(subject);
+        const st = md.match(re, subject);
         assert(st == MatchStatus.match || st == MatchStatus.noMatch);
         if (st == MatchStatus.match)
             cur = [cast(long) md.group(0).begin, cast(long) md.group(0).end];
@@ -130,7 +130,7 @@ unittest
         bool ok;
         auto md = MatchData.createFromPattern(re, ok);
         assert(ok);
-        assert(md.match("a 10-20"w) == MatchStatus.match);
+        assert(md.match(re, "a 10-20"w) == MatchStatus.match);
         assert(md.group(0) == Capture(2, 7, true));
         assert(md.group(1) == Capture(2, 4, true));
         assert(md.group(2) == Capture(5, 7, true));
@@ -140,17 +140,17 @@ unittest
         assert(named.valid);
         auto md2 = MatchData.createFromPattern(named, ok);
         assert(ok);
-        assert(md2.match("x a=b"w) == MatchStatus.match);
+        assert(md2.match(named, "x a=b"w) == MatchStatus.match);
         assert(md2.group(named, "k"w) == Capture(2, 3, true));
         assert(md2.group(named, "v"w) == Capture(4, 5, true));
-        assert(md2.match("k="w) == MatchStatus.match);
+        assert(md2.match(named, "k="w) == MatchStatus.match);
         assert(md2.group(named, "v"w) == Capture(2, 2, true), "an empty group took part");
 
         auto alt = Regex.compile(`(a)|(b)`w, Flags.utf | jitOff, e);
         assert(alt.valid);
         auto md3 = MatchData.createFromPattern(alt, ok);
         assert(ok);
-        assert(md3.match("b"w) == MatchStatus.match);
+        assert(md3.match(alt, "b"w) == MatchStatus.match);
         assert(!md3.group(1).participated && md3.group(2) == Capture(0, 1, true));
     }
 }
@@ -167,7 +167,7 @@ unittest
         auto md = MatchData.createFromPattern(re, ok);
         assert(ok);
         size_t[2][] all;
-        for (auto r = md.matches("one, two;three"w); !r.empty; r.popFront())
+        for (auto r = md.matches(re, "one, two;three"w); !r.empty; r.popFront())
             all ~= [r.front.begin, r.front.end];
         assert(all == [[0, 3], [5, 8], [9, 14]]);
     }
