@@ -1,7 +1,9 @@
 # pcre2 (pcre2-d)
 
 D binding for [PCRE2](https://github.com/PCRE2Project/pcre2): the **16-bit** library only, so patterns and
-subjects are UTF-16 (`wchar`) and all positions are UTF-16 code unit offsets. The whole API is `@nogc nothrow`.
+subjects are UTF-16 (`wchar`) and all positions are UTF-16 code unit offsets. The whole API is `@nogc nothrow`, and
+`@safe` code under `-preview=dip1000` can use it: a subject on the stack is matched, a range is walked, and a range
+cannot outlive its `MatchData` or its subject. `compile`, `getErrorMessage` and `config` are `pure`.
 PCRE2 is bundled and compiled on your machine; nothing is downloaded at build time.
 
 - **Bundled engine:** PCRE2 **10.49**, see [VENDOR.md](VENDOR.md)
@@ -56,9 +58,18 @@ immutable forThreads = Regex.compile(`ERROR`w, Flags.utf, err); // compile is pu
 - **Qualified copies.** A `Regex` copies into and out of `const`, `immutable` and `shared`; `compile` is `pure`, so
   `immutable re = Regex.compile(...)` works. `immutable` is the way to give a regex to other threads (it converts to
   the `const` the matching calls take). `std.concurrency`'s `spawn` and `send` do not take it: Phobos cannot pass a
-  struct with a destructor to `spawn`, and `Variant` does not support copy constructors. A struct that holds a
-  `Regex` copies as usual, but into `immutable` only if it has its own copy constructor or is made by a `pure`
-  function.
+  struct with a destructor to `spawn`, and `Variant` does not support copy constructors. Put it into an `immutable`
+  class instead: a class goes by reference, so nothing is copied on the way.
+  ```d
+  final class RegexBox { Regex re; this(ref const Regex r) immutable pure { re = r; } }
+  tid.send(new immutable RegexBox(re));          // the thread: auto re = receiveOnly!(immutable RegexBox)().re;
+  ```
+  A struct that holds a `Regex` copies as usual, but into `immutable` only if it has its own copy constructor or is
+  made by a `pure` function (`compile` is one, so a builder of such a struct can be too):
+  ```d
+  struct Compiled { Regex regex; Regex interpreted; }
+  immutable(Compiled) build(const(wchar)[] pattern) pure { CompileError e; Compiled c = ...; return c; }
+  ```
 - **Names** follow the C functions without the `pcre2_` prefix: `match`, `getErrorMessage`, `getStartchar`,
   `substringNumberFromName`, `createFromPattern`, `config`. Extras built on them add a suffix (`matchLossy`,
   `matchesLossy`). The names of 0.1.0 (`search`, `errorMessage`, `badUtfOffset`, `groupIndex`) are gone since 0.2.0.
@@ -78,10 +89,12 @@ immutable forThreads = Regex.compile(`ERROR`w, Flags.utf, err); // compile is pu
   Lossy call on the same `MatchData`; a `matchesLossy` range notices that and ends with `MatchStatus.error`. The Lossy
   functions validate the text even for a regex compiled with `noUtfCheck`.
 - UTF check and speed: with `Flags.noUtfCheck`, `match` skips the validity check of PCRE2 (and uses `pcre2_jit_match`
-  for a JIT-compiled pattern). `matchLossy` / `matchesLossy` validate by design, but first look for any surrogate unit
-  (a branch-free loop): a text with none is valid UTF-16 and is matched without the check, so the common case costs
-  close to `noUtfCheck` (one extra, simple pass over the text); a text with a surrogate (paired or lone) is validated and, if needed, repaired. On short
-  log messages the PCRE2 check is about half of the cost of a simple match.
+  for a JIT-compiled pattern). `matchLossy` / `matchesLossy` validate by design, but by themselves, never by the
+  check of PCRE2: a branch-free pass looks for any surrogate unit; a text with none (the common case) is matched at
+  once, a text with some is looked at by blocks of 16 units, only the blocks with a surrogate unit by unit. Paired
+  surrogates only: matched as it is; a lone one: the repaired copy, valid by construction, is matched. Either way
+  through `pcre2_jit_match` for a JIT-compiled pattern. On short log messages the PCRE2 check is more than half of the
+  cost of a simple match (about 15 ns of a match against 50 of the checked one, for 100 units).
 - `badOffset`: `start` is past the end of the subject or inside a surrogate pair. An invalid `Regex` / `MatchData` gives
   `error` / 0 values instead of crashing.
 - Ownership and threading: [OWNERSHIP.md](OWNERSHIP.md). `Regex` is shared and immutable; `MatchData` is per thread.

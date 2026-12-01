@@ -76,7 +76,7 @@ struct CompileError
 
 /// Writes the PCRE2 message for `code` into `buf` (ASCII narrowed to char) and returns the used slice.
 /// (`pcre2_get_error_message`)
-const(char)[] getErrorMessage(int code, char[] buf) nothrow @nogc @trusted
+const(char)[] getErrorMessage(int code, return scope char[] buf) pure nothrow @nogc @trusted
 {
     wchar[256] tmp = void;
     const n = pcre2_get_error_message_16(code, tmp.ptr, tmp.length);
@@ -97,14 +97,14 @@ enum ConfigWhat : uint
 }
 
 /// Value of a numeric build-time option of the linked library, or -1 on error (`pcre2_config`).
-int config(ConfigWhat what) nothrow @nogc @trusted
+int config(ConfigWhat what) pure nothrow @nogc @trusted
 {
     int v;
     return pcre2_config_16(what, &v) == 0 ? v : -1;
 }
 
 /// True if the linked PCRE2 was built with the JIT compiler (`config(ConfigWhat.jit) == 1`).
-bool libraryHasJit() nothrow @nogc @trusted
+bool libraryHasJit() pure nothrow @nogc @trusted
 {
     return config(ConfigWhat.jit) == 1;
 }
@@ -378,6 +378,8 @@ struct MatchData
         /// answers alone cannot show. Only the `unittest` configuration of this package sets `PCRE2D_TestHooks`:
         /// a dependent's build, unittest or not, has neither the field nor the count.
         size_t utfChecks;
+        /// Test only, as `utfChecks`: texts copied with their lone surrogates read as U+FFFD by the Lossy functions.
+        size_t repairs;
     }
 
     @disable this(this);
@@ -490,7 +492,7 @@ struct MatchData
     }
 
     /// Matches `subject` with `re` from code unit offset `start` (`pcre2_match`). Groups are then available.
-    MatchStatus match(ref const Regex re, const(wchar)[] subject, size_t start = 0) nothrow @nogc @trusted
+    MatchStatus match(ref const Regex re, scope const(wchar)[] subject, size_t start = 0) nothrow @nogc @trusted
     {
         return matchWith(cast(Payload*) re.payload, subject, start);
     }
@@ -578,10 +580,12 @@ struct MatchData
     /// only if it is not valid UTF-16; the copy has the same length, so every offset is that of `subject`.
     /// Returns `MatchStatus.error` if the copy cannot be allocated. The copy lives in this `MatchData` until
     /// the next Lossy call. With `Flags.matchInvalidUtf` nothing is ever repaired (that flag already accepts
-    /// the subject). A subject with no surrogate unit at all is known to be valid and matched without the UTF
-    /// check of PCRE2 (through `pcre2_jit_match` for a JIT-compiled pattern); otherwise the check is made even
-    /// if the regex was compiled with `noUtfCheck`, unlike `match`.
-    MatchStatus matchLossy(ref const Regex re, const(wchar)[] subject, size_t start = 0) nothrow @nogc @trusted
+    /// the subject), and without `Flags.utf` a surrogate is a unit like any other. The UTF check of PCRE2 is never
+    /// made: the binding sees itself whether the surrogates of the part PCRE2 can read are paired (a branch-free
+    /// pass when there is none), matches the text as it is if they are, the repaired copy (valid by construction)
+    /// if not, through `pcre2_jit_match` for a JIT-compiled pattern. So the text is validated even for a regex
+    /// compiled with `noUtfCheck`, unlike `match`.
+    MatchStatus matchLossy(ref const Regex re, scope const(wchar)[] subject, size_t start = 0) nothrow @nogc @trusted
     {
         return matchLossyWith(cast(Payload*) re.payload, subject, start);
     }
@@ -591,26 +595,29 @@ struct MatchData
         const used = usePayload(p);
         if (used != 0)
             return failedUse(used);
-        // A text without any surrogate unit is valid UTF-16, so the check of PCRE2 (about half of the cost of a
-        // short match) is skipped; with a surrogate, paired or lone, the text is validated here even for a regex
-        // compiled with `noUtfCheck`: that is the point of the function.
-        auto st = run(subject, start, hasSurrogate(readableTail(subject, start)) ? 0 : PCRE2_NO_UTF_CHECK);
-        if (st != MatchStatus.badUtf)
-            return st;
-        const fixed = repaired(subject);
-        if (fixed is null)
+        final switch (lossyPlan(subject, start))
         {
-            err = PCRE2_ERROR_NOMEMORY;
-            return MatchStatus.error;
+        case Lossy.asIs:
+            return run(subject, start, PCRE2_NO_UTF_CHECK);
+        case Lossy.byPcre2:
+            return run(subject, start, 0);
+        case Lossy.repair:
+            const fixed = repaired(subject);
+            if (fixed is null)
+            {
+                err = PCRE2_ERROR_NOMEMORY;
+                return MatchStatus.error;
+            }
+            return run(fixed, start, PCRE2_NO_UTF_CHECK);
         }
-        return matchWith(p, fixed, start);
     }
 
     /// `matches` that reads lone surrogates as U+FFFD, like `matchLossy`. The subject given to the range is
     /// the copy while one is needed. Another Lossy call on this `MatchData` rewrites that copy, so it ends the
     /// range at once: the range becomes empty with `status == MatchStatus.error` (never a stale read). `re` must
     /// stay alive while the range is used.
-    Matches matchesLossy(ref const Regex re, const(wchar)[] subject, size_t start = 0) return nothrow @nogc @trusted
+    Matches matchesLossy(ref const Regex re, return scope const(wchar)[] subject, size_t start = 0)
+        return nothrow @nogc @trusted
     {
         return matchesLossyWith(cast(Payload*) re.payload, subject, start);
     }
@@ -620,19 +627,45 @@ struct MatchData
         const used = usePayload(p);
         if (used != 0)
             return failedRange(used);
-        auto r = matchesChecked(subject, start);
-        if (r.status != MatchStatus.badUtf)
-            return r;
-        const fixed = repaired(subject);
-        if (fixed is null)
+        final switch (lossyPlan(subject, start))
         {
-            err = PCRE2_ERROR_NOMEMORY;
-            r.status = MatchStatus.error;
+        case Lossy.asIs:
+            auto r = Matches(&this, subject, start);
+            r.skipCheck = true;
+            r.advance();
+            return r;
+        case Lossy.byPcre2:
+            return matchesWith(p, subject, start);
+        case Lossy.repair:
+            const fixed = repaired(subject);
+            if (fixed is null)
+                return failedRange(PCRE2_ERROR_NOMEMORY);
+            auto r = Matches(&this, fixed, start);
+            r.skipCheck = true; // valid by construction
+            r.gen = fixGen;
+            r.advance();
             return r;
         }
-        auto fr = matchesWith(p, fixed, start);
-        fr.gen = fixGen;
-        return fr;
+    }
+
+    // How the Lossy functions match `subject` from `start`
+    private enum Lossy
+    {
+        asIs, // valid UTF-16 where PCRE2 can read it, or no UTF at all: matched as it is, unchecked
+        repair, // a lone surrogate where PCRE2 can read: the repaired copy is matched, unchecked
+        byPcre2, // `Flags.matchInvalidUtf`: PCRE2 reads invalid units by its own rule
+    }
+
+    private Lossy lossyPlan(const(wchar)[] subject, size_t start) const pure nothrow @nogc @safe
+    {
+        if (curOptions & PCRE2_MATCH_INVALID_UTF)
+            return Lossy.byPcre2;
+        if (!(curOptions & PCRE2_UTF))
+            return Lossy.asIs;
+        const tail = readableTail(subject, start);
+        if (!hasSurrogate(tail)) // the common case, a branch-free pass
+            return Lossy.asIs;
+        return hasLoneSurrogate(subject, subject.length - tail.length) ? Lossy.repair : Lossy.asIs;
     }
 
     // The part of `subject` a match from `start` can read: PCRE2 looks back at most `curMaxLookbehind` characters
@@ -645,18 +678,6 @@ struct MatchData
         const end = start < subject.length ? start : subject.length;
         const back = cast(size_t) curMaxLookbehind * 2 + 2;
         return subject[(end > back ? end - back : 0) .. $];
-    }
-
-    // `matches` that validates the subject even when the regex has `noUtfCheck`
-    private Matches matchesChecked(const(wchar)[] subject, size_t start) return nothrow @nogc @trusted
-    {
-        auto r = Matches(&this, subject, start);
-        if (hasSurrogate(readableTail(subject, start)))
-            r.forceCheck = true;
-        else
-            r.skipCheck = true; // no surrogate unit: valid UTF-16, no need to validate
-        r.advance();
-        return r;
     }
 
     // An empty range that says why
@@ -682,6 +703,8 @@ struct MatchData
             fixCap = subject.length;
         }
         ++fixGen;
+        version (PCRE2D_TestHooks)
+            ++repairs;
         auto o = fixBuf[0 .. subject.length];
         foreach (i, unit; subject)
         {
@@ -708,7 +731,8 @@ struct MatchData
     /// stop (`matchLimit`, ...) is reported the same way: an empty range or a range that ends early, with that
     /// `status`. Using another `Regex` with this `MatchData` while a range is open ends the range with `error`.
     /// `re` must stay alive while the range is used.
-    Matches matches(ref const Regex re, const(wchar)[] subject, size_t start = 0) return nothrow @nogc @trusted
+    Matches matches(ref const Regex re, return scope const(wchar)[] subject, size_t start = 0)
+        return nothrow @nogc @trusted
     {
         return matchesWith(cast(Payload*) re.payload, subject, start);
     }
@@ -722,6 +746,45 @@ struct MatchData
         r.advance();
         return r;
     }
+}
+
+// True if `text[from .. $]` has a surrogate that is not half of a pair. A low one at `from` pairs with a high one
+// just before it (the readable part may begin inside a pair). Blocks of 16 units without a surrogate are passed by a
+// branch-free test, which is meant to let a compiler vectorize it; only a block with one is looked at unit by unit.
+private bool hasLoneSurrogate(const(wchar)[] text, size_t from) pure nothrow @nogc @safe
+{
+    enum block = 16;
+    size_t i = from;
+    while (i < text.length)
+    {
+        const blockEnd = text.length - i > block ? i + block : text.length;
+        bool any = false;
+        foreach (unit; text[i .. blockEnd])
+            any |= (unit & 0xF800) == 0xD800;
+        if (!any)
+        {
+            i = blockEnd;
+            continue;
+        }
+        for (; i < blockEnd; ++i) // a pair at the end of the block takes the first unit of the next one
+        {
+            const unit = text[i];
+            if ((unit & 0xF800) != 0xD800)
+                continue;
+            if (unit <= 0xDBFF) // a high one needs a low one next
+            {
+                if (i + 1 < text.length && (text[i + 1] & 0xFC00) == 0xDC00)
+                {
+                    ++i;
+                    continue;
+                }
+                return true;
+            }
+            if (!(i == from && i > 0 && (text[i - 1] & 0xFC00) == 0xD800)) // a low one not after a high one
+                return true;
+        }
+    }
+    return false;
 }
 
 // True if `text` has any surrogate unit (paired or lone). Without one it is valid UTF-16. The loop has no branch,
@@ -743,7 +806,6 @@ struct Matches
     private bool emptyPrev;
     private bool started;
     private bool done;
-    private bool forceCheck; // validate the first subject even if the regex has noUtfCheck
     private bool skipCheck; // the subject is known to be valid: no check, even for the first step
     private size_t gen; // not 0: the subject is the repair buffer of the MatchData, valid while its fixGen is this
     private size_t useGen; // the MatchData's useGen when the range was made: another regex makes it stale
@@ -756,11 +818,11 @@ struct Matches
         this.useGen = m.useGen;
     }
 
-    @property bool empty() const pure nothrow @nogc @safe { return done; }
-    @property Capture front() const pure nothrow @nogc @safe { return m.group(0); }
-    void popFront() nothrow @nogc @safe { advance(); }
+    @property bool empty() const scope pure nothrow @nogc @safe { return done; }
+    @property Capture front() const scope pure nothrow @nogc @safe { return m.group(0); }
+    void popFront() scope nothrow @nogc @safe { advance(); }
 
-    private void advance() nothrow @nogc @trusted
+    private void advance() scope nothrow @nogc @trusted
     {
         if (done)
             return;
@@ -774,7 +836,7 @@ struct Matches
         // After the first successful call the subject is known valid: skip re-validation (avoids O(n^2)).
         const invalidOk = (m.curOptions & PCRE2_MATCH_INVALID_UTF) != 0;
         uint extra = 0;
-        if (!invalidOk && (started || skipCheck || (m.curNoUtfCheck && !forceCheck)))
+        if (!invalidOk && (started || skipCheck || m.curNoUtfCheck))
             extra = PCRE2_NO_UTF_CHECK;
         if (emptyPrev)
             extra |= PCRE2_NOTEMPTY_ATSTART | PCRE2_ANCHORED;

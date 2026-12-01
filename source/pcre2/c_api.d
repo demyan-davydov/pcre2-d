@@ -59,8 +59,9 @@ pcre2_code_16* pcre2_compile_16(PCRE2_SPTR16 pattern, PCRE2_SIZE length, uint op
     int* errorcode, PCRE2_SIZE* erroroffset, pcre2_compile_context_16* ccontext);
 void pcre2_code_free_16(pcre2_code_16* code);
 int pcre2_pattern_info_16(const(pcre2_code_16)* code, uint what, void* where);
-int pcre2_config_16(uint what, void* where);
-int pcre2_get_error_message_16(int errorcode, wchar* buffer, PCRE2_SIZE bufflen);
+// These two only read the constant tables of the library and write into the given buffer: `pure`
+int pcre2_config_16(uint what, void* where) pure;
+int pcre2_get_error_message_16(int errorcode, wchar* buffer, PCRE2_SIZE bufflen) pure;
 
 pcre2_match_data_16* pcre2_match_data_create_16(uint ovecsize, pcre2_general_context_16* gcontext);
 pcre2_match_data_16* pcre2_match_data_create_from_pattern_16(const(pcre2_code_16)* code,

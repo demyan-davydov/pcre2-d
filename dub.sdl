@@ -46,7 +46,7 @@ configuration "unittest" {
     lflags "/LIBPATH:$PCRE2_PACKAGE_DIR/build/lib" platform="windows"
     libs "pcre2d"
     sourcePaths "source" "tests"
-    versions "PCRE2D_TestHooks" # the test-only counters of the library (MatchData.utfChecks)
+    versions "PCRE2D_TestHooks" # the test-only counters of the library (MatchData.utfChecks, repairs)
     dflags "-preview=in" "-preview=dip1000" "-preview=dtorfields" platform="ldc"
     importPaths "source" "tests"
 }

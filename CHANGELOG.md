@@ -12,11 +12,22 @@ Breaking: the names of 0.1.0 and the `MatchData` tied to a `Regex` are removed.
 - `Regex` copies into and out of `const`, `immutable` and `shared` (copy constructors instead of the postblit), and
   `Regex.compile` is `pure`, so `immutable re = Regex.compile(...)` works: an immutable `Regex` is the way to give it to
   other threads. `std.concurrency` still cannot pass it (Phobos limits, see README).
+- `getErrorMessage`, `config` and `libraryHasJit` are `pure` (`pcre2_get_error_message` and `pcre2_config` only read
+  constant tables), so a `pure` builder of a struct holding regexes can tell its errors.
+- `@safe` under `-preview=dip1000`: `Matches.empty`, `front` and `popFront` are `scope`, the subject of `match` /
+  `matchLossy` is `scope` and of `matches` / `matchesLossy` `return scope`, the buffer of `getErrorMessage` `return
+  scope`. A range is walked and a stack buffer is matched from `@safe` code; a range still cannot outlive its
+  `MatchData` or its subject.
+- `matchLossy` / `matchesLossy` no longer call the UTF check of PCRE2. They see themselves whether the surrogates of the
+  readable part are paired (by blocks of 16 units, only blocks with a surrogate unit by unit) and match the text as it
+  is, or the repaired copy, both unchecked. On a 100-unit line, M1: with emoji 57 → 39 ns, with a lone surrogate
+  119 → 71 ns; 880k units with one lone surrogate 0.91 → 0.54 ms (the copy used to be checked a second time).
+  Without `Flags.utf` nothing is repaired (a surrogate is a unit), as before; `Flags.matchInvalidUtf` keeps PCRE2's rule.
 - Tests: the fast path of `matchLossy` / `matchesLossy` is now pinned. The `unittest` configuration of this package
   sets the version `PCRE2D_TestHooks`, under which `MatchData.utfChecks` counts the calls where PCRE2 validated the
-  subject; a dependent's build, unittest or not, has neither the field nor the count. A test checks that a text
-  without surrogates (also one whose surrogate lies before the readable part) is matched with no check, while a pair
-  or a lone surrogate is checked. Closes the known issue of 0.1.2.
+  subject and `MatchData.repairs` the repaired copies; a dependent's build, unittest or not, has neither. Tests check
+  that no text is checked by PCRE2 in the Lossy functions and that only a lone surrogate in the readable part makes a
+  copy (pairs across blocks and across the start of the readable part included). Closes the known issue of 0.1.2.
 
 ## 0.1.3 (2026-11-25)
 

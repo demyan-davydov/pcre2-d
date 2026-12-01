@@ -1011,19 +1011,60 @@ unittest
             assert(!rf.empty && rf.front == Capture(12, 17, true));
             assert(md.utfChecks == before, "only the readable part of the text decides");
 
-            // a valid pair: checked once, by one match and by a whole range alike
+            // a valid pair: the binding sees the pairs itself, so neither a check of PCRE2 nor a repair
             before = md.utfChecks;
-            assert(md.matchLossy(re, paired) == MatchStatus.match);
-            assert(md.utfChecks == before + 1);
-            before = md.utfChecks;
+            size_t repairs = md.repairs;
+            assert(md.matchLossy(re, paired) == MatchStatus.match && md.group(0) == Capture(6, 11, true));
             for (auto rp = md.matchesLossy(re, paired); !rp.empty; rp.popFront()) {}
-            assert(md.utfChecks == before + 1);
+            assert(md.utfChecks == before && md.repairs == repairs,
+                "a text whose surrogates are all paired is not checked");
 
-            // a lone surrogate: checked (and then repaired)
-            before = md.utfChecks;
+            // a lone surrogate: repaired once, and the copy (valid by construction) matched with no check either
             assert(md.matchLossy(re, lone) == MatchStatus.match && md.group(0) == Capture(5, 10, true));
-            assert(md.utfChecks > before);
+            assert(md.repairs == repairs + 1 && md.utfChecks == before, "the repaired copy is not checked again");
+            auto rl = md.matchesLossy(re, lone);
+            assert(!rl.empty && rl.front == Capture(5, 10, true));
+            assert(md.repairs == repairs + 2 && md.utfChecks == before);
         }
+}
+
+@("the Lossy functions: a pair cut by the start of the readable part is a pair, and a regex without utf is never repaired")
+unittest
+{
+    immutable wchar high = 0xD83D, low = 0xDE00;
+    foreach (jitOff; [Flags.none, Flags.noJit])
+    {
+        bool ok;
+        auto md = MatchData.create(ok);
+        assert(ok);
+        // `d` has no look-behind: from start 5 the readable part begins at 3, the low half of the pair at 2..4
+        auto re = mk(`d`w, Flags.utf | jitOff);
+        immutable wstring cut = "ab"w ~ high ~ low ~ "cd"w;
+        size_t repairs = md.repairs, checks = md.utfChecks;
+        assert(md.matchLossy(re, cut, 5) == MatchStatus.match && md.group(0) == Capture(5, 6, true));
+        assert(md.repairs == repairs && md.utfChecks == checks, "the low half after a high one is not lone");
+        // a start inside the pair is still refused
+        assert(md.matchLossy(re, cut, 3) == MatchStatus.badOffset);
+
+        // the pass goes by blocks of 16 units: a pair across two blocks is a pair, a lone one after a clean block is lone
+        immutable wstring across = "aaaaaaaaaaaaaaa"w ~ high ~ low ~ "d"w; // the high unit ends the first block
+        assert(md.matchLossy(re, across) == MatchStatus.match && md.group(0) == Capture(17, 18, true));
+        assert(md.repairs == repairs, "a pair across two blocks");
+        immutable wstring after = "aaaaaaaaaaaaaaaaaaaa"w ~ low ~ "d"w;
+        assert(md.matchLossy(re, after) == MatchStatus.match && md.group(0) == Capture(21, 22, true));
+        assert(md.repairs == repairs + 1, "a lone low one in the second block");
+        immutable wstring last = "aaaaaaaaaaaaaaad"w ~ high; // a high one at the very end, no unit after it
+        assert(md.matchLossy(re, last) == MatchStatus.match && md.repairs == repairs + 2);
+        repairs = md.repairs;
+
+        // without utf a surrogate is a unit like any other: matched as itself, not read as U+FFFD
+        auto units = mk(`\x{d800}`w, jitOff);
+        immutable wstring lone = "a"w ~ cast(wchar) 0xD800 ~ "b"w;
+        assert(md.matchLossy(units, lone) == MatchStatus.match && md.group(0) == Capture(1, 2, true));
+        auto r = md.matchesLossy(units, lone);
+        assert(!r.empty && r.front == Capture(1, 2, true));
+        assert(md.repairs == repairs, "no repair without utf");
+    }
 }
 
 @("a Regex is copied into immutable, shared and const and back; copies share the compiled pattern")
@@ -1132,4 +1173,80 @@ unittest
     static assert(!__traits(compiles, (ref MatchData m) => m.matches("a"w)));
     static assert(!__traits(compiles, (ref MatchData m) => m.matchLossy("a"w)));
     static assert(!__traits(compiles, (ref MatchData m) => m.matchesLossy("a"w)));
+}
+
+@("a struct holding regexes is built by a pure function, its errors told, and comes out immutable")
+unittest
+{
+    static struct Compiled
+    {
+        Regex regex;
+        Regex interpreted;
+    }
+
+    static immutable(Compiled) build(const(wchar)[] pattern, out CompileError e) pure nothrow @nogc
+    {
+        Compiled c = {regex: Regex.compile(pattern, Flags.utf, e)};
+        if (c.regex.jitEnabled && libraryHasJit() && config(ConfigWhat.unicode) == 1)
+        {
+            CompileError none;
+            c.interpreted = Regex.compile(pattern, Flags.utf | Flags.noJit, none);
+        }
+        return c;
+    }
+
+    static const(char)[] tell(int code, return scope char[] buffer) pure nothrow @nogc @safe
+    {
+        return getErrorMessage(code, buffer);
+    }
+
+    CompileError e;
+    immutable good = build(`a+`w, e);
+    assert(good.regex.valid && good.interpreted.valid == good.regex.jitEnabled);
+    immutable bad = build(`(`w, e);
+    char[64] buffer;
+    assert(!bad.regex.valid && tell(e.code, buffer[]).length > 0);
+}
+
+@("@safe code under dip1000 walks a range, matches a stack buffer, and cannot let a range outlive what it reads")
+unittest
+{
+    static size_t walk(ref const Regex re, ref MatchData md) @safe nothrow @nogc
+    {
+        size_t n;
+        foreach (m; md.matches(re, "a1 b22"w))
+            n += m.length;
+        for (auto r = md.matchesLossy(re, "c333"w); !r.empty; r.popFront())
+            n += r.front.length;
+        return n;
+    }
+
+    static size_t onStack(ref const Regex re, ref MatchData md) @safe nothrow @nogc
+    {
+        wchar[6] buffer = "x 12 3"w;
+        size_t n;
+        if (md.match(re, buffer[]) == MatchStatus.match && md.matchLossy(re, buffer[]) == MatchStatus.match)
+            ++n;
+        foreach (m; md.matches(re, buffer[]))
+            n += m.length;
+        foreach (m; md.matchesLossy(re, buffer[]))
+            n += m.length;
+        return n;
+    }
+
+    auto re = mk(`\d+`w, Flags.utf);
+    bool ok;
+    auto md = MatchData.create(ok);
+    assert(ok && walk(re, md) == 6 && onStack(re, md) == 7);
+
+    // what must stay refused: a range that outlives its MatchData or its subject
+    static assert(!__traits(compiles, (ref Regex r) @safe {
+        bool made;
+        auto local = MatchData.create(made);
+        return local.matches(r, "a"w);
+    }));
+    static assert(!__traits(compiles, (ref Regex r, ref MatchData m) @safe {
+        wchar[2] buffer = "aa"w;
+        return m.matches(r, buffer[]);
+    }));
 }
