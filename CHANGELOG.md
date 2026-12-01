@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-01)
 
 Breaking: the names of 0.1.0 and the `MatchData` tied to a `Regex` are removed.
 
