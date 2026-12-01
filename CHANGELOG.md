@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Tests: the fast path of `matchLossy` / `matchesLossy` is now pinned. A unittest build counts the calls where PCRE2
+  validated the subject (`MatchData.utfChecks`, only under `version (unittest)`; release builds have neither the field
+  nor the count), and a test checks that a text without surrogates (also one whose surrogate lies before the readable
+  part) is matched with no check, while a pair or a lone surrogate is checked. Closes the known issue of 0.1.2.
+
 ## 0.1.3 (2026-11-25)
 
 - `MatchData` that is not tied to a `Regex`: `MatchData.create(ok)` / `create(ovectorGroups, ok)` (`ok` last, as in the other `create`s), then
@@ -16,7 +23,7 @@
   So a lone surrogate lying before that part of the text is neither seen nor repaired: PCRE2 does not read it either,
   and the result does not change.
 
-Known issues (open):
+Known issues (closed in Unreleased):
 
 - Nothing in the tests shows that the fast path of `matchLossy` / `matchesLossy` is really taken: the tests compare
   answers only, so a change that validates every text again would pass them and lose the speed-up silently.

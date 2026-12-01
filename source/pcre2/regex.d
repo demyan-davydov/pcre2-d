@@ -312,6 +312,14 @@ struct MatchData
         size_t fixGen; // bumped every time the repair buffer is rewritten; ranges over it check it
     }
 
+    version (unittest)
+    {
+        /// Test only (unittest builds): calls where PCRE2 validated the subject as UTF-16. The tests read it to
+        /// see that the fast path of `matchLossy` / `matchesLossy` (no check for a text without surrogates) is
+        /// taken, which their answers alone cannot show.
+        size_t utfChecks;
+    }
+
     @disable this(this);
 
     /// Creates an unbound scratch with room for 16 groups (the ovector grows by itself when a `Regex` with more
@@ -479,6 +487,9 @@ struct MatchData
         rc = (curJit && (opts & PCRE2_NO_UTF_CHECK) && !(curOptions & PCRE2_MATCH_INVALID_UTF))
             ? pcre2_jit_match_16(curCode, s, subject.length, start, opts, md, mc)
             : pcre2_match_16(curCode, s, subject.length, start, opts, md, mc);
+        version (unittest)
+            if ((curOptions & PCRE2_UTF) && !(opts & PCRE2_NO_UTF_CHECK) && !(curOptions & PCRE2_MATCH_INVALID_UTF))
+                ++utfChecks;
         err = 0;
         if (rc > 0 || rc == 0) // rc == 0: ovector too small, cannot happen (it holds the groups of the regex)
             return MatchStatus.match;

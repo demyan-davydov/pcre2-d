@@ -975,3 +975,56 @@ unittest
         }
     }
 }
+
+@("matchLossy and matchesLossy skip the UTF check of PCRE2 for a text without surrogates (the fast path is taken)")
+unittest
+{
+    immutable wchar high = 0xD800;
+    immutable wstring plain = "xx ERROR yy ERROR"w;
+    immutable wstring paired = "xx 😀 ERROR yy"w;
+    immutable wstring lone = "xx "w ~ high ~ " ERROR yy"w;
+    immutable wstring far = "x"w ~ high ~ " ........ ERROR"w; // the surrogate lies before what a match from 6 reads
+    foreach (flags; [Flags.utf, Flags.utf | Flags.noUtfCheck])
+        foreach (jitOff; [Flags.none, Flags.noJit])
+        {
+            auto re = mk(`ERROR`w, flags | jitOff);
+            auto checked = mk(`ERROR`w, Flags.utf | jitOff);
+            bool ok;
+            auto md = MatchData.create(ok);
+            assert(ok);
+
+            // the counter sees a check: a plain `match` with a regex that has no `noUtfCheck` validates the text
+            size_t before = md.utfChecks;
+            assert(md.match(checked, plain) == MatchStatus.match);
+            assert(md.utfChecks == before + 1, "the counter counts the checks of PCRE2");
+
+            // no surrogate: no check, neither for one match nor for every step of a range
+            before = md.utfChecks;
+            assert(md.matchLossy(re, plain) == MatchStatus.match && md.group(0) == Capture(3, 8, true));
+            size_t n;
+            auto r = md.matchesLossy(re, plain);
+            for (; !r.empty; r.popFront())
+                ++n;
+            assert(n == 2 && r.status == MatchStatus.noMatch);
+            assert(md.utfChecks == before, "a text without surrogates is matched without the UTF check");
+
+            // a lone surrogate before the readable part is not seen: still no check
+            assert(md.matchLossy(re, far, 6) == MatchStatus.match && md.group(0) == Capture(12, 17, true));
+            auto rf = md.matchesLossy(re, far, 6);
+            assert(!rf.empty && rf.front == Capture(12, 17, true));
+            assert(md.utfChecks == before, "only the readable part of the text decides");
+
+            // a valid pair: checked once, by one match and by a whole range alike
+            before = md.utfChecks;
+            assert(md.matchLossy(re, paired) == MatchStatus.match);
+            assert(md.utfChecks == before + 1);
+            before = md.utfChecks;
+            for (auto rp = md.matchesLossy(re, paired); !rp.empty; rp.popFront()) {}
+            assert(md.utfChecks == before + 1);
+
+            // a lone surrogate: checked (and then repaired)
+            before = md.utfChecks;
+            assert(md.matchLossy(re, lone) == MatchStatus.match && md.group(0) == Capture(5, 10, true));
+            assert(md.utfChecks > before);
+        }
+}
